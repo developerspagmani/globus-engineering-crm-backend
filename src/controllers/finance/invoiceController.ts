@@ -4,7 +4,8 @@ import { AuthRequest } from '../../middleware/authMiddleware';
 import { logAudit } from '../../utils/auditLogger';
 import { withRetry } from '../../utils/retry';
 import crypto from 'crypto';
-import { getItemKey, getGenericKey, consumeFromPools } from '../logistics/inwardController';
+import { getItemKey, getGenericKey, consumeFromPools, calculateInwardItemBalances } from '../logistics/inwardController';
+import { doesInvoiceMatchInward, buildInwardInvoiceOrConditions } from '../../utils/inwardInvoiceMatcher';
 
 export const getAllInvoices = async (req: AuthRequest, res: Response) => {
   const user = req.user;
@@ -24,14 +25,14 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
       });
       if (dbUser?.company_id) effectiveCompanyId = dbUser.company_id;
     }
-  } catch (err) {}
+  } catch (err) { }
 
   const rawInvoiceNos = (req.query.invoice_nos || req.query.invoiceNos || '') as string;
 
   // 2. Pagination & Filter Params
   const page = parseInt(req.query.page as string) || 1;
   const requestedLimit = parseInt(req.query.limit as string);
-  
+
   // If we are in "Selection" mode (ids provided) OR the frontend requests a large batch (usually 100 for dropdowns), 
   let limit = requestedLimit || 10;
   if (rawInvoiceNos || req.query.type === 'selection') {
@@ -58,7 +59,7 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
     if (effectiveCompanyId) {
       baseWhere.AND.push({ company_id: String(effectiveCompanyId) });
     } else if (user && user.role !== 'super_admin') {
-      baseWhere.AND.push({ id: -1 }); 
+      baseWhere.AND.push({ id: -1 });
     }
 
     const id = (req.query.id || req.query.invoice_id) as string;
@@ -105,7 +106,7 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
               ]
             });
           }
-        } catch (e) {}
+        } catch (e) { }
       }
     }
 
@@ -178,17 +179,17 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
         select: { id: true }
       });
       const inwardIds = relatedInwards.map(i => i.id);
-      
+
       if (partyType === 'vendor') {
-         baseWhere.AND.push({ inward_id: { in: inwardIds } });
+        baseWhere.AND.push({ inward_id: { in: inwardIds } });
       } else if (partyType === 'customer') {
-         baseWhere.AND.push({
-           OR: [
-             { inward_id: { in: inwardIds } },
-             { inward_id: null },
-             { inward_id: '' }
-           ]
-         });
+        baseWhere.AND.push({
+          OR: [
+            { inward_id: { in: inwardIds } },
+            { inward_id: null },
+            { inward_id: '' }
+          ]
+        });
       }
     }
 
@@ -213,72 +214,72 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
     // Smart Status Filter
     if (status && status !== 'all') {
       const statusType = status.toLowerCase();
-      
+
       const allInvoices = await prisma.legacyInvoice.findMany({
-          where: baseWhere,
-          select: { id: true, invoice_date: true, total: true, grand_total: true, paid_amount: true, status: true, sub_total: true, tax_total: true, bill_type: true }
+        where: baseWhere,
+        select: { id: true, invoice_date: true, total: true, grand_total: true, paid_amount: true, status: true, sub_total: true, tax_total: true, bill_type: true }
       });
 
       let statusIds: number[] = [];
       if (statusType === 'pending') {
-          const cutoffDate = new Date('2025-01-01T00:00:00.000Z');
-          const pendingWhere = {
-            ...baseWhere,
-            AND: [
-              ...(baseWhere.AND || []),
-              { invoice_date: { gte: cutoffDate } },
-              {
-                status: {
-                  notIn: ['PAID', 'COMPLETED', 'CANCELLED', 'cancelled', 'paid', 'completed', 'CLOSED', 'closed', 'SETTLED', 'settled']
-                }
+        const cutoffDate = new Date('2025-01-01T00:00:00.000Z');
+        const pendingWhere = {
+          ...baseWhere,
+          AND: [
+            ...(baseWhere.AND || []),
+            { invoice_date: { gte: cutoffDate } },
+            {
+              status: {
+                notIn: ['PAID', 'COMPLETED', 'CANCELLED', 'cancelled', 'paid', 'completed', 'CLOSED', 'closed', 'SETTLED', 'settled']
               }
-            ]
-          };
-          const allInvoices = await prisma.legacyInvoice.findMany({
-              where: pendingWhere,
-              select: { id: true, invoice_date: true, total: true, grand_total: true, paid_amount: true, status: true, sub_total: true, tax_total: true, bill_type: true }
-          });
-          statusIds = allInvoices
-              .filter(inv => {
-                  const st = (inv.status || '').toUpperCase().trim();
-                  if (st === 'PAID' || st === 'COMPLETED' || st === 'CANCELLED' || st === 'CLOSED' || st === 'SETTLED') return false;
+            }
+          ]
+        };
+        const allInvoices = await prisma.legacyInvoice.findMany({
+          where: pendingWhere,
+          select: { id: true, invoice_date: true, total: true, grand_total: true, paid_amount: true, status: true, sub_total: true, tax_total: true, bill_type: true }
+        });
+        statusIds = allInvoices
+          .filter(inv => {
+            const st = (inv.status || '').toUpperCase().trim();
+            if (st === 'PAID' || st === 'COMPLETED' || st === 'CANCELLED' || st === 'CLOSED' || st === 'SETTLED') return false;
 
-                  const isWop = inv.bill_type === 'without_process' || String(inv.bill_type).toLowerCase().includes('without');
-                  const taxable = isWop ? 0 : (inv.sub_total ?? (parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0));
-                  const taxVal  = isWop ? 0 : (inv.tax_total ?? (parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0));
-                  let grand = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-                  if (grand <= 0 && taxable > 0) grand = taxable + taxVal;
-                  const paid = parseFloat(String(inv.paid_amount || '0').replace(/[^\d.]/g, '')) || 0;
-                  
-                  return (grand - paid) > 0.5 && grand > 0;
-              })
-              .map(inv => inv.id);
+            const isWop = inv.bill_type === 'without_process' || String(inv.bill_type).toLowerCase().includes('without');
+            const taxable = isWop ? 0 : (inv.sub_total ?? (parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0));
+            const taxVal = isWop ? 0 : (inv.tax_total ?? (parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0));
+            let grand = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+            if (grand <= 0 && taxable > 0) grand = taxable + taxVal;
+            const paid = parseFloat(String(inv.paid_amount || '0').replace(/[^\d.]/g, '')) || 0;
+
+            return (grand - paid) > 0.5 && grand > 0;
+          })
+          .map(inv => inv.id);
       } else if (statusType === 'paid') {
-          statusIds = allInvoices
-              .filter(inv => {
-                  const st = (inv.status || '').toUpperCase().trim();
-                  if (st === 'PAID' || st === 'COMPLETED' || st === 'CLOSED' || st === 'SETTLED') return true;
-                  const isWop = inv.bill_type === 'without_process' || String(inv.bill_type).toLowerCase().includes('without');
-                  const taxable = isWop ? 0 : (inv.sub_total ?? (parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0));
-                  const taxVal  = isWop ? 0 : (inv.tax_total ?? (parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0));
-                  let grand = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-                  if (grand <= 0 && taxable > 0) grand = taxable + taxVal;
-                  const paid = parseFloat(String(inv.paid_amount || '0').replace(/[^\d.]/g, '')) || 0;
-                  return (grand - paid) <= 0.5;
-              })
-              .map(inv => inv.id);
+        statusIds = allInvoices
+          .filter(inv => {
+            const st = (inv.status || '').toUpperCase().trim();
+            if (st === 'PAID' || st === 'COMPLETED' || st === 'CLOSED' || st === 'SETTLED') return true;
+            const isWop = inv.bill_type === 'without_process' || String(inv.bill_type).toLowerCase().includes('without');
+            const taxable = isWop ? 0 : (inv.sub_total ?? (parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0));
+            const taxVal = isWop ? 0 : (inv.tax_total ?? (parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0));
+            let grand = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+            if (grand <= 0 && taxable > 0) grand = taxable + taxVal;
+            const paid = parseFloat(String(inv.paid_amount || '0').replace(/[^\d.]/g, '')) || 0;
+            return (grand - paid) <= 0.5;
+          })
+          .map(inv => inv.id);
       } else {
-          filteredWhere.AND.push({
-            OR: [
-              { status: status.toUpperCase() },
-              { status: status.toLowerCase() },
-              { status }
-            ]
-          });
+        filteredWhere.AND.push({
+          OR: [
+            { status: status.toUpperCase() },
+            { status: status.toLowerCase() },
+            { status }
+          ]
+        });
       }
 
       if (statusType === 'pending' || statusType === 'paid') {
-          filteredWhere.AND.push({ id: { in: statusIds } });
+        filteredWhere.AND.push({ id: { in: statusIds } });
       }
     }
 
@@ -286,7 +287,7 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
     if (rawInvoiceNos) {
       const parts = rawInvoiceNos.split(',').map(n => n.trim()).filter(n => n !== '');
       const numericParts = parts.map(n => parseInt(n)).filter(n => !isNaN(n));
-      
+
       const invoiceConditions = [
         { id: { in: numericParts } }
       ];
@@ -320,13 +321,13 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
         // Use Float columns if available, otherwise parse legacy String columns
         const isWop = inv.bill_type === 'without_process' || String(inv.bill_type).toLowerCase().includes('without');
         const taxable = isWop ? 0 : (inv.sub_total ?? (parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0));
-        const taxVal  = isWop ? 0 : (inv.tax_total ?? (parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0));
-        
+        const taxVal = isWop ? 0 : (inv.tax_total ?? (parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0));
+
         let grand = (inv.grand_total_float ?? (parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0));
-        
+
         // Fallback: If grand_total is zero but we have taxable total, reconstruct the grand total
         if (grand <= 0 && taxable > 0) {
-            grand = taxable + taxVal;
+          grand = taxable + taxVal;
         }
 
         const paid = parseFloat(String(inv.paid_amount || '0').replace(/[^\d.]/g, '')) || 0;
@@ -335,15 +336,15 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
 
         let isCritical = 0;
         if (outstanding > 0.5 && inv.invoice_date) {
-            const diff = Date.now() - new Date(inv.invoice_date).getTime();
-            if (diff > 90 * 24 * 60 * 60 * 1000) isCritical = 1;
+          const diff = Date.now() - new Date(inv.invoice_date).getTime();
+          if (diff > 90 * 24 * 60 * 60 * 1000) isCritical = 1;
         }
 
         return {
           totalTaxable: acc.totalTaxable + taxable,
-          totalGrand:   acc.totalGrand   + grand,
-          totalPaid:    acc.totalPaid    + paid,
-          totalTax:     acc.totalTax     + (tax > 0 ? tax : 0),
+          totalGrand: acc.totalGrand + grand,
+          totalPaid: acc.totalPaid + paid,
+          totalTax: acc.totalTax + (tax > 0 ? tax : 0),
           totalOutstanding: acc.totalOutstanding + (outstanding > 0.1 ? outstanding : 0),
           criticalOverdue: acc.criticalOverdue + isCritical
         };
@@ -420,7 +421,7 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
           if (grand <= 0) {
             const isWop = inv.bill_type === 'without_process' || String(inv.bill_type).toLowerCase().includes('without');
             const taxable = isWop ? 0 : (inv.sub_total ?? (parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0));
-            const taxVal  = isWop ? 0 : (inv.tax_total ?? (parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0));
+            const taxVal = isWop ? 0 : (inv.tax_total ?? (parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0));
             if (taxable > 0) grand = taxable + taxVal;
           }
           return grand;
@@ -433,217 +434,208 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
         state_code: inv.customer?.state_code || '',
         status: inv.status || 'DRAFT',
         taxTotal: (() => {
-            let t = parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
-            const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
-            if (t === 0 && gt > 0 && st > 0) t = Math.max(0, gt - st - oc);
-            return t;
+          let t = parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
+          const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
+          if (t === 0 && gt > 0 && st > 0) t = Math.max(0, gt - st - oc);
+          return t;
         })(),
         taxRate: (() => {
-            let r = parseFloat(String(inv.tax_rate || '0').replace(/[^\d.]/g, '')) || 0;
-            const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
-            const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
-            if (r === 0 && gt > 0 && st > 0) {
-               const t = Math.max(0, gt - st - oc);
-               if (t > 0) r = Math.round((t / st) * 100);
-            }
-            return r;
+          let r = parseFloat(String(inv.tax_rate || '0').replace(/[^\d.]/g, '')) || 0;
+          const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
+          const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
+          if (r === 0 && gt > 0 && st > 0) {
+            const t = Math.max(0, gt - st - oc);
+            if (t > 0) r = Math.round((t / st) * 100);
+          }
+          return r;
         })(),
         inwardId: inv.inward_id,
         inward_id: inv.inward_id,
         inwardNo: inv.inward_no,
         inward_no: inv.inward_no,
         gst1: (() => {
-            let t = parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
-            const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
-            if (t === 0 && gt > 0 && st > 0) t = Math.max(0, gt - st - oc);
-            const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
-            if (isIntra && t > 0 && (!inv.gst1 || inv.gst1 === '0' || inv.gst1 === '0.00')) return String(t / 2);
-            return inv.gst1;
+          let t = parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
+          const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
+          if (t === 0 && gt > 0 && st > 0) t = Math.max(0, gt - st - oc);
+          const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
+          if (isIntra && t > 0 && (!inv.gst1 || inv.gst1 === '0' || inv.gst1 === '0.00')) return String(t / 2);
+          return inv.gst1;
         })(),
         gst2: (() => {
-            let t = parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
-            const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
-            if (t === 0 && gt > 0 && st > 0) t = Math.max(0, gt - st - oc);
-            const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
-            if (isIntra && t > 0 && (!inv.gst2 || inv.gst2 === '0' || inv.gst2 === '0.00')) return String(t / 2);
-            return inv.gst2;
+          let t = parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
+          const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
+          if (t === 0 && gt > 0 && st > 0) t = Math.max(0, gt - st - oc);
+          const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
+          if (isIntra && t > 0 && (!inv.gst2 || inv.gst2 === '0' || inv.gst2 === '0.00')) return String(t / 2);
+          return inv.gst2;
         })(),
         igst: (() => {
-            let t = parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
-            const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
-            if (t === 0 && gt > 0 && st > 0) t = Math.max(0, gt - st - oc);
-            const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
-            if (!isIntra && t > 0 && (!inv.igst || inv.igst === '0' || inv.igst === '0.00')) return String(t);
-            return inv.igst;
+          let t = parseFloat(String(inv.tax_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
+          const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
+          if (t === 0 && gt > 0 && st > 0) t = Math.max(0, gt - st - oc);
+          const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
+          if (!isIntra && t > 0 && (!inv.igst || inv.igst === '0' || inv.igst === '0.00')) return String(t);
+          return inv.igst;
         })(),
         gst1_per: (() => {
-            let r = parseFloat(String(inv.tax_rate || '0').replace(/[^\d.]/g, '')) || 0;
-            const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
-            const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
-            if (r === 0 && gt > 0 && st > 0) {
-               const t = Math.max(0, gt - st - oc);
-               if (t > 0) r = Math.round((t / st) * 100);
-            }
-            const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
-            if (isIntra && r > 0 && (!inv.gst1_per || inv.gst1_per === '0' || inv.gst1_per === '0.00')) return String(r / 2);
-            return inv.gst1_per;
+          let r = parseFloat(String(inv.tax_rate || '0').replace(/[^\d.]/g, '')) || 0;
+          const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
+          const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
+          if (r === 0 && gt > 0 && st > 0) {
+            const t = Math.max(0, gt - st - oc);
+            if (t > 0) r = Math.round((t / st) * 100);
+          }
+          const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
+          if (isIntra && r > 0 && (!inv.gst1_per || inv.gst1_per === '0' || inv.gst1_per === '0.00')) return String(r / 2);
+          return inv.gst1_per;
         })(),
         gst2_per: (() => {
-            let r = parseFloat(String(inv.tax_rate || '0').replace(/[^\d.]/g, '')) || 0;
-            const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
-            const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
-            if (r === 0 && gt > 0 && st > 0) {
-               const t = Math.max(0, gt - st - oc);
-               if (t > 0) r = Math.round((t / st) * 100);
-            }
-            const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
-            if (isIntra && r > 0 && (!inv.gst2_per || inv.gst2_per === '0' || inv.gst2_per === '0.00')) return String(r / 2);
-            return inv.gst2_per;
+          let r = parseFloat(String(inv.tax_rate || '0').replace(/[^\d.]/g, '')) || 0;
+          const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
+          const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
+          if (r === 0 && gt > 0 && st > 0) {
+            const t = Math.max(0, gt - st - oc);
+            if (t > 0) r = Math.round((t / st) * 100);
+          }
+          const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
+          if (isIntra && r > 0 && (!inv.gst2_per || inv.gst2_per === '0' || inv.gst2_per === '0.00')) return String(r / 2);
+          return inv.gst2_per;
         })(),
         igst_per: (() => {
-            let r = parseFloat(String(inv.tax_rate || '0').replace(/[^\d.]/g, '')) || 0;
-            const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
-            const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
-            const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
-            if (r === 0 && gt > 0 && st > 0) {
-               const t = Math.max(0, gt - st - oc);
-               if (t > 0) r = Math.round((t / st) * 100);
-            }
-            const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
-            if (!isIntra && r > 0 && (!inv.igst_per || inv.igst_per === '0' || inv.igst_per === '0.00')) return String(r);
-            return inv.igst_per;
+          let r = parseFloat(String(inv.tax_rate || '0').replace(/[^\d.]/g, '')) || 0;
+          const gt = parseFloat(String(inv.grand_total || '0').replace(/[^\d.]/g, '')) || 0;
+          const st = parseFloat(String(inv.total || '0').replace(/[^\d.]/g, '')) || 0;
+          const oc = parseFloat(String(inv.other_charges || '0').replace(/[^\d.]/g, '')) || 0;
+          if (r === 0 && gt > 0 && st > 0) {
+            const t = Math.max(0, gt - st - oc);
+            if (t > 0) r = Math.round((t / st) * 100);
+          }
+          const isIntra = (inv.state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
+          if (!isIntra && r > 0 && (!inv.igst_per || inv.igst_per === '0' || inv.igst_per === '0.00')) return String(r);
+          return inv.igst_per;
         })()
       };
 
       if (rawInvoiceNos && mapped.inwardId) {
-         try {
-             const inward = await prisma.inwardEntry.findUnique({
-                 where: { id: mapped.inwardId }
-             });
-             
-             if (inward && inward.items_json) {
-                 const inwardItems = JSON.parse(inward.items_json);
+        try {
+          const inward = await prisma.inwardEntry.findUnique({
+            where: { id: mapped.inwardId }
+          });
 
-                 // Sum quantities from ALL OTHER invoices (exclude current invoice)
-                 const searchIds = [mapped.inwardId];
-                 if (inward.inward_no) {
-                   searchIds.push(String(inward.inward_no));
-                   searchIds.push(`inw_${inward.inward_no}`);
-                 }
-                 const orConditions: any[] = [{ inward_id: { in: searchIds } }];
-                 if (inward.inward_no && !isNaN(parseInt(String(inward.inward_no), 10))) {
-                   orConditions.push({ inward_no: parseInt(String(inward.inward_no), 10) });
-                 }
-                 if (inward.dc_no && inward.customer_id && !isNaN(parseInt(String(inward.customer_id), 10))) {
-                   orConditions.push({
-                     dc_no: String(inward.dc_no).trim(),
-                     customer_id: parseInt(String(inward.customer_id), 10)
-                   });
-                 }
-                 const otherInvoices = await prisma.legacyInvoice.findMany({
-                     where: {
-                       AND: [
-                         { id: { not: inv.id } },
-                         { OR: orConditions }
-                       ]
-                     }
-                 });
-                 
-                 // Group billed by other invoices with process awareness
-                 const billedByOthersSpecific = new Map<string, number>();
-                 const billedByOthersGeneric = new Map<string, number>();
-                 otherInvoices.forEach(otherInv => {
-                     const otherItems = JSON.parse(otherInv.items_json || '[]');
-                     otherItems.forEach((oi: any) => {
-                         const d = String(oi.description || oi.item_name || '').toLowerCase().trim();
-                         const p = String(oi.process || '').toLowerCase().trim();
-                         const qty = (Number(oi.quantity || 0) + Number(oi.wopQty || 0));
-                         if (qty <= 0) return;
-                         if (p) {
-                           const k = getItemKey(d, p);
-                           billedByOthersSpecific.set(k, (billedByOthersSpecific.get(k) || 0) + qty);
-                         } else if (d) {
-                           billedByOthersGeneric.set(d, (billedByOthersGeneric.get(d) || 0) + qty);
-                         }
-                     });
-                 });
+          if (inward && inward.items_json) {
+            const inwardItems = JSON.parse(inward.items_json);
 
-                 // Pool total inward quantities available
-                 const inwardPoolSpecific = new Map<string, number>();
-                 const inwardPoolGeneric = new Map<string, number>();
-                 inwardItems.forEach((ii: any) => {
-                     const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
-                     const p = String(ii.process || '').toLowerCase().trim();
-                     const qty = Number(ii.quantity ?? ii.vendorWorkBalance ?? ii.billingBalance ?? ii.remainingQty ?? 0);
-                     if (qty <= 0) return;
-                     if (p) {
-                       const k = getItemKey(d, p);
-                       inwardPoolSpecific.set(k, (inwardPoolSpecific.get(k) || 0) + qty);
-                     } else if (d) {
-                       inwardPoolGeneric.set(d, (inwardPoolGeneric.get(d) || 0) + qty);
-                     }
-                 });
+            // Sum quantities from ALL OTHER invoices (exclude current invoice)
+            const orConditions = buildInwardInvoiceOrConditions(inward);
+            const targetCompanyId = inv.company_id || effectiveCompanyId;
+            const rawOtherInvoices = orConditions.length > 0
+              ? await prisma.legacyInvoice.findMany({
+                  where: {
+                    AND: [
+                      { id: { not: inv.id } },
+                      { OR: orConditions },
+                      ...(targetCompanyId ? [{ company_id: String(targetCompanyId) }] : [])
+                    ]
+                  }
+                })
+              : [];
+            const otherInvoices = rawOtherInvoices.filter((otherInv: any) => doesInvoiceMatchInward(otherInv, inward));
 
-                 // Track total quantities in THIS invoice
-                 const thisInvSpecific = new Map<string, number>();
-                 const thisInvGeneric = new Map<string, number>();
-                 mapped.items.forEach((item: any) => {
-                     const d = String(item.description || item.item_name || '').toLowerCase().trim();
-                     const p = String(item.process || '').toLowerCase().trim();
-                     const qty = (Number(item.quantity || 0) + Number(item.wopQty || 0));
-                     if (p) {
-                       const k = getItemKey(d, p);
-                       thisInvSpecific.set(k, (thisInvSpecific.get(k) || 0) + qty);
-                     } else if (d) {
-                       thisInvGeneric.set(d, (thisInvGeneric.get(d) || 0) + qty);
-                     }
-                 });
-                 
-                 mapped.items = mapped.items.map((item: any) => {
-                     const d = String(item.description || item.item_name || '').toLowerCase().trim();
-                     const p = String(item.process || '').toLowerCase().trim();
-                     const k = getItemKey(d, p);
-                     
-                     const totalInward = (p && inwardPoolSpecific.has(k)) ? (inwardPoolSpecific.get(k) || 0) : (inwardPoolGeneric.get(d) || 0);
-                     const billedOthers = (p && billedByOthersSpecific.has(k)) ? (billedByOthersSpecific.get(k) || 0) : (billedByOthersGeneric.get(d) || 0);
-                     const myItemQty = (Number(item.quantity || 0) + Number(item.wopQty || 0));
-                     const totalInThisInv = (p && thisInvSpecific.has(k)) ? (thisInvSpecific.get(k) || 0) : (thisInvGeneric.get(d) || 0);
-                     
-                     const otherRowsInThisInv = Math.max(0, totalInThisInv - myItemQty);
-                     const maxAllowed = Math.max(myItemQty, totalInward - billedOthers - otherRowsInThisInv);
-                     item.maxQty = maxAllowed;
-                     return item;
-                 });
-             }
-         } catch (e) {
-             console.error("Failed to calculate maxQty", e);
-         }
+            // Group billed by other invoices with process awareness
+            const billedByOthersSpecific = new Map<string, number>();
+            const billedByOthersGeneric = new Map<string, number>();
+            otherInvoices.forEach(otherInv => {
+              const otherItems = JSON.parse(otherInv.items_json || '[]');
+              otherItems.forEach((oi: any) => {
+                const d = String(oi.description || oi.item_name || '').toLowerCase().trim();
+                const p = String(oi.process || '').toLowerCase().trim();
+                const qty = (Number(oi.quantity || 0) + Number(oi.wopQty || 0));
+                if (qty <= 0) return;
+                if (p) {
+                  const k = getItemKey(d, p);
+                  billedByOthersSpecific.set(k, (billedByOthersSpecific.get(k) || 0) + qty);
+                } else if (d) {
+                  billedByOthersGeneric.set(d, (billedByOthersGeneric.get(d) || 0) + qty);
+                }
+              });
+            });
+
+            // Pool total inward quantities available
+            const inwardPoolSpecific = new Map<string, number>();
+            const inwardPoolGeneric = new Map<string, number>();
+            inwardItems.forEach((ii: any) => {
+              const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
+              const p = String(ii.process || '').toLowerCase().trim();
+              const qty = Number(ii.quantity ?? ii.vendorWorkBalance ?? ii.billingBalance ?? ii.remainingQty ?? 0);
+              if (qty <= 0) return;
+              if (p) {
+                const k = getItemKey(d, p);
+                inwardPoolSpecific.set(k, (inwardPoolSpecific.get(k) || 0) + qty);
+              } else if (d) {
+                inwardPoolGeneric.set(d, (inwardPoolGeneric.get(d) || 0) + qty);
+              }
+            });
+
+            // Track total quantities in THIS invoice
+            const thisInvSpecific = new Map<string, number>();
+            const thisInvGeneric = new Map<string, number>();
+            mapped.items.forEach((item: any) => {
+              const d = String(item.description || item.item_name || '').toLowerCase().trim();
+              const p = String(item.process || '').toLowerCase().trim();
+              const qty = (Number(item.quantity || 0) + Number(item.wopQty || 0));
+              if (p) {
+                const k = getItemKey(d, p);
+                thisInvSpecific.set(k, (thisInvSpecific.get(k) || 0) + qty);
+              } else if (d) {
+                thisInvGeneric.set(d, (thisInvGeneric.get(d) || 0) + qty);
+              }
+            });
+
+            mapped.items = mapped.items.map((item: any) => {
+              const d = String(item.description || item.item_name || '').toLowerCase().trim();
+              const p = String(item.process || '').toLowerCase().trim();
+              const k = getItemKey(d, p);
+
+              const totalInward = (p && inwardPoolSpecific.has(k)) ? (inwardPoolSpecific.get(k) || 0) : (inwardPoolGeneric.get(d) || 0);
+              const billedOthers = (p && billedByOthersSpecific.has(k)) ? (billedByOthersSpecific.get(k) || 0) : (billedByOthersGeneric.get(d) || 0);
+              const myItemQty = (Number(item.quantity || 0) + Number(item.wopQty || 0));
+              const totalInThisInv = (p && thisInvSpecific.has(k)) ? (thisInvSpecific.get(k) || 0) : (thisInvGeneric.get(d) || 0);
+
+              const otherRowsInThisInv = Math.max(0, totalInThisInv - myItemQty);
+              const maxAllowed = Math.max(myItemQty, totalInward - billedOthers - otherRowsInThisInv);
+              item.maxQty = maxAllowed;
+              return item;
+            });
+          }
+        } catch (e) {
+          console.error("Failed to calculate maxQty", e);
+        }
       }
       return mapped;
     }));
 
     // Compute aggregate totals for the CURRENT PAGE only
     const pageAggregates = parsedInvoices.reduce(
-        (acc: any, inv: any) => {
-            return {
-                totalTaxable: acc.totalTaxable + inv.subTotal,
-                totalGrand: acc.totalGrand + inv.grandTotal,
-                totalPaid: acc.totalPaid + inv.paidAmount,
-                totalOutstanding: acc.totalOutstanding + (inv.grandTotal - inv.paidAmount)
-            };
-        },
-        { totalTaxable: 0, totalGrand: 0, totalPaid: 0, totalOutstanding: 0 }
+      (acc: any, inv: any) => {
+        return {
+          totalTaxable: acc.totalTaxable + inv.subTotal,
+          totalGrand: acc.totalGrand + inv.grandTotal,
+          totalPaid: acc.totalPaid + inv.paidAmount,
+          totalOutstanding: acc.totalOutstanding + (inv.grandTotal - inv.paidAmount)
+        };
+      },
+      { totalTaxable: 0, totalGrand: 0, totalPaid: 0, totalOutstanding: 0 }
     );
 
     res.json({
@@ -659,6 +651,92 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
     });
   } catch (error: any) {
     res.status(500).json({ error: 'Failed to fetch invoices', detail: error.message });
+  }
+};
+
+const syncPriceFixingsFromInvoice = async (
+  tx: any,
+  customerId: string | number | null | undefined,
+  customerName: string | null | undefined,
+  companyId: string | null | undefined,
+  items: any[]
+) => {
+  if (!customerId || !items || !Array.isArray(items)) return;
+  const custIdStr = String(customerId).trim();
+  const compIdStr = companyId ? String(companyId).trim() : null;
+
+  for (const it of items) {
+    const rawPrice = parseFloat(String(it.unitPrice ?? it.unit_price ?? it.price ?? '0'));
+    const itemName = String(it.description || it.item_name || '').trim();
+    const processName = String(it.process || '').trim();
+
+    if (!itemName || isNaN(rawPrice) || rawPrice <= 0) continue;
+
+    try {
+      // Find matching price fixing rule by customer, item_name, process_name, and company_id
+      const existingRule = await (tx as any).priceFixing.findFirst({
+        where: {
+          AND: [
+            { customer_id: custIdStr },
+            { item_name: itemName },
+            { process_name: processName },
+            ...(compIdStr ? [{
+              OR: [
+                { company_id: compIdStr },
+                { company_id: compIdStr.toLowerCase() },
+                { company_id: compIdStr.toUpperCase() }
+              ]
+            }] : [])
+          ]
+        }
+      });
+
+      if (existingRule) {
+        if (Math.abs(existingRule.price - rawPrice) > 0.001) {
+          await (tx as any).priceFixing.update({
+            where: { id: existingRule.id },
+            data: {
+              price: rawPrice,
+              customer_name: customerName || existingRule.customer_name,
+            }
+          });
+        }
+      } else {
+        // Find or create item_id
+        let itemId = String(it.itemId || it.item_id || '').trim();
+        if (!itemId) {
+          const matchedItem = await (tx as any).item.findFirst({
+            where: { item_name: itemName }
+          });
+          itemId = matchedItem ? String(matchedItem.id) : crypto.randomUUID();
+        }
+
+        // Find or create process_id
+        let processId = String(it.processId || it.process_id || '').trim();
+        if (!processId && processName) {
+          const matchedProc = await (tx as any).process.findFirst({
+            where: { process_name: processName }
+          });
+          processId = matchedProc ? String(matchedProc.id) : crypto.randomUUID();
+        }
+
+        await (tx as any).priceFixing.create({
+          data: {
+            id: crypto.randomUUID(),
+            customer_id: custIdStr,
+            customer_name: customerName || 'Unknown Customer',
+            item_id: itemId,
+            item_name: itemName,
+            process_id: processId,
+            process_name: processName,
+            price: rawPrice,
+            company_id: compIdStr
+          }
+        });
+      }
+    } catch (e: any) {
+      console.error(`Failed to auto-sync price fixing for "${itemName}" ("${processName}"):`, e.message);
+    }
   }
 };
 
@@ -704,15 +782,15 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
   const taxableAmount = Math.max(0, finalSubTotal - finalDiscount);
   const calculatedTaxTotal = isWOP ? 0 : Math.round(taxableAmount * (finalTaxRate / 100) * 100) / 100;
   const finalTaxTotal = isWOP ? 0 : (taxTotal !== undefined ? parseFloat(String(taxTotal)) : (tax_total !== undefined ? parseFloat(String(tax_total)) : calculatedTaxTotal));
-  
+
   const calculatedGrandTotal = isWOP ? 0 : Math.round(taxableAmount + finalTaxTotal + finalOtherCharges);
   const finalGrandTotal = isWOP ? 0 : (grandTotal !== undefined && parseFloat(String(grandTotal)) > 0 ? parseFloat(String(grandTotal)) : calculatedGrandTotal);
 
   // Exception: Allow 0.00 amount for "Without Process" (WOP) or "Both" (in case only WOP items are present)
   if (!isWOP && (!finalGrandTotal || finalGrandTotal <= 0)) {
-     return res.status(400).json({ 
-        error: 'Cannot create an invoice with 0.00 amount. Please ensure prices and quantities are entered before saving.' 
-     });
+    return res.status(400).json({
+      error: 'Cannot create an invoice with 0.00 amount. Please ensure prices and quantities are entered before saving.'
+    });
   }
 
   const isIntraState = (state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
@@ -728,46 +806,46 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
 
     let invNo = null;
     if (!isWOPChallan) {
-       const lastInv = await (prisma as any).legacyInvoice.findFirst({
-          where: { company_id: String(finalCompanyId), invoice_no: { not: null } },
-          orderBy: { invoice_no: 'desc' },
-          select: { invoice_no: true }
-       });
-       let configNextInvoice = 1;
-       const companyObj = await prisma.company.findUnique({ where: { id: String(finalCompanyId) }});
-       if (companyObj && companyObj.invoice_settings) {
-          try {
-            const settings = JSON.parse(companyObj.invoice_settings);
-            if (settings.nextNumber) configNextInvoice = parseInt(settings.nextNumber) || 1;
-          } catch(e) {}
-       }
-       invNo = Math.max((lastInv?.invoice_no || 0) + 1, configNextInvoice);
+      const lastInv = await (prisma as any).legacyInvoice.findFirst({
+        where: { company_id: String(finalCompanyId), invoice_no: { not: null } },
+        orderBy: { invoice_no: 'desc' },
+        select: { invoice_no: true }
+      });
+      let configNextInvoice = 1;
+      const companyObj = await prisma.company.findUnique({ where: { id: String(finalCompanyId) } });
+      if (companyObj && companyObj.invoice_settings) {
+        try {
+          const settings = JSON.parse(companyObj.invoice_settings);
+          if (settings.nextNumber) configNextInvoice = parseInt(settings.nextNumber) || 1;
+        } catch (e) { }
+      }
+      invNo = Math.max((lastInv?.invoice_no || 0) + 1, configNextInvoice);
     }
-      
+
     let delNo = null;
     if (!isWPInvoice) {
-       let configNextChallan = 1;
-       const companyObj = await prisma.company.findUnique({ where: { id: String(finalCompanyId) }});
-       if (companyObj && companyObj.invoice_settings) {
-          try {
-            const settings = JSON.parse(companyObj.invoice_settings);
-            if (settings.nextChallanNumber) configNextChallan = parseInt(settings.nextChallanNumber) || 1;
-          } catch(e) {}
-       }
+      let configNextChallan = 1;
+      const companyObj = await prisma.company.findUnique({ where: { id: String(finalCompanyId) } });
+      if (companyObj && companyObj.invoice_settings) {
+        try {
+          const settings = JSON.parse(companyObj.invoice_settings);
+          if (settings.nextChallanNumber) configNextChallan = parseInt(settings.nextChallanNumber) || 1;
+        } catch (e) { }
+      }
 
-       // We cap at 8999 to prevent the sequence from jumping to the 9000 invoice series 
-       // in case a crossover occurred in the legacyInvoice table.
-       const lastDel = await (prisma as any).legacyInvoice.findFirst({
-          where: { 
-             company_id: String(finalCompanyId), 
-             delivery_no: { not: null, lt: 9000 },
-             bill_type: { in: ['without_process', 'both', 'Without Process', 'Both'] }
-          },
-          orderBy: { delivery_no: 'desc' },
-          select: { delivery_no: true }
-       });
-       
-       delNo = Math.max((lastDel?.delivery_no || 0) + 1, configNextChallan);
+      // We cap at 8999 to prevent the sequence from jumping to the 9000 invoice series 
+      // in case a crossover occurred in the legacyInvoice table.
+      const lastDel = await (prisma as any).legacyInvoice.findFirst({
+        where: {
+          company_id: String(finalCompanyId),
+          delivery_no: { not: null, lt: 9000 },
+          bill_type: { in: ['without_process', 'both', 'Without Process', 'Both'] }
+        },
+        orderBy: { delivery_no: 'desc' },
+        select: { delivery_no: true }
+      });
+
+      delNo = Math.max((lastDel?.delivery_no || 0) + 1, configNextChallan);
     }
 
     const invoiceData = {
@@ -827,7 +905,7 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
         const newInvoice = await (tx as any).legacyInvoice.create({
           data: {
             ...invoiceData,
-            inward_no: actualInwardNo || invNo // Use actual inward no if found, fallback to invoice no for legacy compatibility
+            inward_no: actualInwardNo
           },
           include: { customer: true }
         });
@@ -843,75 +921,24 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
               searchIds.push(String(entry.inward_no));
               searchIds.push(`inw_${entry.inward_no}`);
             }
-            const invoiceOr: any[] = [{ inward_id: { in: searchIds } }];
-            if (entry.inward_no && !isNaN(parseInt(String(entry.inward_no), 10))) {
-              invoiceOr.push({ inward_no: parseInt(String(entry.inward_no), 10) });
-            }
-            if (entry.dc_no && entry.customer_id && !isNaN(parseInt(String(entry.customer_id), 10))) {
-              invoiceOr.push({
-                dc_no: String(entry.dc_no).trim(),
-                customer_id: parseInt(String(entry.customer_id), 10)
-              });
-            }
-            const allInvoices = await tx.legacyInvoice.findMany({ where: { OR: invoiceOr } });
-            const allOutwards = await tx.outwardEntry.findMany({
-              where: {
-                OR: [
-                  { inward_id: { in: searchIds } },
-                  { inward_no: { in: searchIds } }
-                ]
-              }
-            });
-            
-            const invoicedSpecific = new Map<string, number>();
-            const invoicedGeneric = new Map<string, number>();
-            const dispatchedSpecific = new Map<string, number>();
-            const dispatchedGeneric = new Map<string, number>();
+            const invoiceOr = buildInwardInvoiceOrConditions(entry);
+            const targetCompanyId = finalCompanyId || entry.company_id;
+            const invWhere: any = { OR: invoiceOr };
+            if (targetCompanyId) invWhere.company_id = String(targetCompanyId);
+            const outWhere: any = {
+              OR: [
+                { inward_id: { in: searchIds } },
+                { inward_no: { in: searchIds } }
+              ]
+            };
+            if (targetCompanyId) outWhere.company_id = String(targetCompanyId);
+            const rawAllInvoices = invoiceOr.length > 0 ? await tx.legacyInvoice.findMany({ where: invWhere }) : [];
+            const allInvoices = rawAllInvoices.filter((inv: any) => doesInvoiceMatchInward(inv, entry));
+            const allOutwards = await tx.outwardEntry.findMany({ where: outWhere });
 
-            allInvoices.forEach((inv: any) => {
-              const invItems = JSON.parse(inv.items_json || '[]');
-              invItems.forEach((ii: any) => {
-                const qty = (parseFloat(ii.qty || ii.quantity || '0') + parseFloat(ii.wopQty || ii.wop_qty || '0'));
-                if (qty <= 0) return;
-                const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
-                const p = String(ii.process || '').toLowerCase().trim();
-                if (p) {
-                  invoicedSpecific.set(getItemKey(d, p), (invoicedSpecific.get(getItemKey(d, p)) || 0) + qty);
-                } else if (d) {
-                  invoicedGeneric.set(d, (invoicedGeneric.get(d) || 0) + qty);
-                }
-              });
-            });
-
-            allOutwards.forEach((ow: any) => {
-              const owItems = JSON.parse(ow.items_json || '[]');
-              owItems.forEach((oi: any) => {
-                if (ow.party_type !== 'vendor') {
-                  const qty = parseFloat(oi.quantity || oi.qty || '0');
-                  if (qty <= 0) return;
-                  const d = String(oi.description || oi.item_name || '').toLowerCase().trim();
-                  const p = String(oi.process || '').toLowerCase().trim();
-                  if (p) {
-                    dispatchedSpecific.set(getItemKey(d, p), (dispatchedSpecific.get(getItemKey(d, p)) || 0) + qty);
-                  } else if (d) {
-                    dispatchedGeneric.set(d, (dispatchedGeneric.get(d) || 0) + qty);
-                  }
-                }
-              });
-            });
-
-            let allBilled = true;
-            let allDispatched = true;
-
-            originalItems.forEach((item: any) => {
-               const original = parseFloat(item.quantity || item.qty || '0');
-               const d = String(item.description || item.item_name || '').toLowerCase().trim();
-               const p = String(item.process || '').toLowerCase().trim();
-               const billed = consumeFromPools(invoicedSpecific, invoicedGeneric, original, d, p);
-               const dispatched = consumeFromPools(dispatchedSpecific, dispatchedGeneric, original, d, p);
-               if (billed < original - 0.5) allBilled = false;
-               if (dispatched < original - 0.5) allDispatched = false;
-            });
+            const balanceItems = calculateInwardItemBalances(originalItems, allInvoices, allOutwards, []);
+            const allBilled = balanceItems.every((it: any) => (it.billingBalance || 0) <= 0.5);
+            const allDispatched = balanceItems.every((it: any) => (it.dispatchBalance || 0) <= 0.5);
 
             await tx.inwardEntry.update({
               where: { id: inwardIdStr },
@@ -922,76 +949,76 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
 
         // --- CONSOLIDATED CHALLAN LOGIC ---
         if (inwardId) {
-            const existingChallans = await tx.challan.findMany({
-                where: { inward_id: String(inwardId) }
+          const existingChallans = await tx.challan.findMany({
+            where: { inward_id: String(inwardId) }
+          });
+          const existingChallan = existingChallans[0];
+
+          const isWop = String(billType || '').toLowerCase().includes('without');
+          const currentItems = (items || []).map((it: any) => ({
+            description: it.description,
+            quantity: isWop ? 0 : Number(it.quantity || 0),
+            wopQty: isWop ? (Number(it.wopQty) || Number(it.quantity) || 0) : Number(it.wopQty || 0),
+            unit: it.unit || 'pcs',
+            hsnCode: it.hsnCode || ''
+          }));
+
+          if (existingChallan) {
+            const oldItems = JSON.parse(existingChallan.items_json || '[]');
+            await tx.challan.update({
+              where: { id: existingChallan.id },
+              data: {
+                items_json: JSON.stringify([...oldItems, ...currentItems]),
+                vehicle_no: vehicleNo || vehicle_no || existingChallan.vehicle_no || 'N/A'
+              }
             });
-            const existingChallan = existingChallans[0];
-            
-            const isWop = String(billType || '').toLowerCase().includes('without');
-            const currentItems = (items || []).map((it: any) => ({
-                description: it.description,
-                quantity: isWop ? 0 : Number(it.quantity || 0),
-                wopQty: isWop ? (Number(it.wopQty) || Number(it.quantity) || 0) : Number(it.wopQty || 0),
-                unit: it.unit || 'pcs',
-                hsnCode: it.hsnCode || ''
-            }));
 
-            if (existingChallan) {
-                const oldItems = JSON.parse(existingChallan.items_json || '[]');
-                await tx.challan.update({
-                    where: { id: existingChallan.id },
-                    data: {
-                        items_json: JSON.stringify([...oldItems, ...currentItems]),
-                        vehicle_no: vehicleNo || vehicle_no || existingChallan.vehicle_no || 'N/A'
-                    }
-                });
-
-                // If the user explicitly provided a challanNumber, respect it and update the existing challan.
-                // Otherwise, update the legacyInvoice's delivery_no to match the existing challan
-                const matched = String(existingChallan.challan_no || '').match(/\d+/);
-                const actualChallanNo = matched ? parseInt(matched[0]) : null;
-                if (delNo) {
-                    await tx.challan.update({
-                        where: { id: existingChallan.id },
-                        data: { challan_no: `DC-${delNo}` }
-                    });
-                } else if (actualChallanNo) {
-                    await (tx as any).legacyInvoice.update({
-                        where: { id: newInvoice.id },
-                        data: { delivery_no: actualChallanNo }
-                    });
-                }
-            } else {
-                // Generate a new Delivery Challan regardless of billType
-                const challanNumVal = delNo || invNo || newInvoice.id;
-                await tx.challan.create({
-                    data: {
-                        id: `CHL-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-                        challan_no: `DC-${challanNumVal}`,
-                        party_id: String(customerId || ''),
-                        party_name: String(customerName || 'N/A'),
-                        party_type: 'customer',
-                        company_id: String(finalCompanyId || ''),
-                        date: new Date(),
-                        type: 'delivery',
-                        bill_type: billType || 'Both',
-                        status: 'dispatched',
-                        items_json: JSON.stringify(currentItems),
-                        vehicle_no: String(vehicleNo || vehicle_no || 'N/A'),
-                        driver_name: 'N/A',
-                        inward_id: String(inwardId),
-                        inward_no: String(inward_no || dc_no || dcNo || 'N/A')
-                    }
-                });
-
-                // Update the legacyInvoice's delivery_no to match the newly generated challan
-                if (delNo) {
-                    await (tx as any).legacyInvoice.update({
-                        where: { id: newInvoice.id },
-                        data: { delivery_no: delNo }
-                    });
-                }
+            // If the user explicitly provided a challanNumber, respect it and update the existing challan.
+            // Otherwise, update the legacyInvoice's delivery_no to match the existing challan
+            const matched = String(existingChallan.challan_no || '').match(/\d+/);
+            const actualChallanNo = matched ? parseInt(matched[0]) : null;
+            if (delNo) {
+              await tx.challan.update({
+                where: { id: existingChallan.id },
+                data: { challan_no: `DC-${delNo}` }
+              });
+            } else if (actualChallanNo) {
+              await (tx as any).legacyInvoice.update({
+                where: { id: newInvoice.id },
+                data: { delivery_no: actualChallanNo }
+              });
             }
+          } else {
+            // Generate a new Delivery Challan regardless of billType
+            const challanNumVal = delNo || invNo || newInvoice.id;
+            await tx.challan.create({
+              data: {
+                id: `CHL-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                challan_no: `DC-${challanNumVal}`,
+                party_id: String(customerId || ''),
+                party_name: String(customerName || 'N/A'),
+                party_type: 'customer',
+                company_id: String(finalCompanyId || ''),
+                date: new Date(),
+                type: 'delivery',
+                bill_type: billType || 'Both',
+                status: 'dispatched',
+                items_json: JSON.stringify(currentItems),
+                vehicle_no: String(vehicleNo || vehicle_no || 'N/A'),
+                driver_name: 'N/A',
+                inward_id: String(inwardId),
+                inward_no: String(inward_no || dc_no || dcNo || 'N/A')
+              }
+            });
+
+            // Update the legacyInvoice's delivery_no to match the newly generated challan
+            if (delNo) {
+              await (tx as any).legacyInvoice.update({
+                where: { id: newInvoice.id },
+                data: { delivery_no: delNo }
+              });
+            }
+          }
         }
 
         // --- LEDGER ENTRY LOGIC ---
@@ -1026,7 +1053,7 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
             description: `Job Work Charge (Inward: ${inward.inward_no}): Invoice ${newInvoice.invoice_no || newInvoice.id}`,
             reference_id: String(newInvoice.id)
           });
-        } 
+        }
         // 2. Logic for Customer Invoices (Receivables)
         else if (customerId && finalGrandTotal > 0) {
           const custLastEntry = await (tx.ledgerEntry as any).findFirst({
@@ -1061,6 +1088,15 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
           await (tx.ledgerEntry as any).create({ data: entryData });
         }
 
+        // Auto-sync Price Fixings from Invoice items
+        await syncPriceFixingsFromInvoice(
+          tx,
+          customerId,
+          customerName,
+          finalCompanyId,
+          items
+        );
+
         return newInvoice;
       }, {
         maxWait: 15000,
@@ -1090,383 +1126,357 @@ export const updateInvoice = async (req: AuthRequest, res: Response) => {
   const {
     date, dueDate, customerId, customerName,
     address, subTotal, grandTotal, items, billType, inwardId, status, notes, gstin, state, tax_rate, taxRate, other_charges, other_charges_desc, taxTotal, tax_total, discount,
-    shippingName, shipping_name, shippingAddress, shipping_address, shippingState, shipping_state, shippingGstin, shipping_gstin } = req.body;
+  shippingName, shipping_name, shippingAddress, shipping_address, shippingState, shipping_state, shippingGstin, shipping_gstin,
+    company_id, companyId
+} = req.body;
 
-  const isWOP = String(billType || '').toLowerCase().includes('without');
-  const finalTaxRate = (tax_rate || taxRate) ? (parseFloat(String(tax_rate || taxRate)) || 18) : 18;
-  const finalDiscount = discount !== undefined ? (parseFloat(String(discount || '0')) || 0) : undefined;
-  const finalOtherCharges = other_charges !== undefined ? (parseFloat(String(other_charges || '0')) || 0) : undefined;
+const isWOP = String(billType || '').toLowerCase().includes('without');
+const finalTaxRate = (tax_rate || taxRate) ? (parseFloat(String(tax_rate || taxRate)) || 18) : 18;
+const finalDiscount = discount !== undefined ? (parseFloat(String(discount || '0')) || 0) : undefined;
+const finalOtherCharges = other_charges !== undefined ? (parseFloat(String(other_charges || '0')) || 0) : undefined;
 
-  let processedItems: any[] | undefined = undefined;
-  let finalSubTotal = subTotal !== undefined ? parseFloat(String(subTotal || '0')) : undefined;
-  let finalGrandTotal = grandTotal !== undefined ? parseFloat(String(grandTotal || '0')) : undefined;
-  let finalTaxTotal: number | undefined = undefined;
+let processedItems: any[] | undefined = undefined;
+let finalSubTotal = subTotal !== undefined ? parseFloat(String(subTotal || '0')) : undefined;
+let finalGrandTotal = grandTotal !== undefined ? parseFloat(String(grandTotal || '0')) : undefined;
+let finalTaxTotal: number | undefined = undefined;
 
-  if (items && Array.isArray(items)) {
-    processedItems = items.map((it: any) => {
-      const qty = isWOP ? 0 : (parseFloat(String(it.quantity ?? it.qty ?? '0')) || 0);
-      const wop = parseFloat(String(it.wopQty ?? it.wop_qty ?? '0')) || 0;
-      const price = parseFloat(String(it.unitPrice ?? it.unit_price ?? it.price ?? '0')) || 0;
-      const amount = isWOP ? 0 : Math.round(qty * price * 100) / 100;
-      const tax = Math.round(amount * (finalTaxRate / 100) * 100) / 100;
-      return {
-        ...it,
-        quantity: qty,
-        wopQty: wop,
-        unitPrice: price,
-        amount,
-        tax,
-        total: Math.round((amount + tax) * 100) / 100
-      };
-    });
+if (items && Array.isArray(items)) {
+  processedItems = items.map((it: any) => {
+    const qty = isWOP ? 0 : (parseFloat(String(it.quantity ?? it.qty ?? '0')) || 0);
+    const wop = parseFloat(String(it.wopQty ?? it.wop_qty ?? '0')) || 0;
+    const price = parseFloat(String(it.unitPrice ?? it.unit_price ?? it.price ?? '0')) || 0;
+    const amount = isWOP ? 0 : Math.round(qty * price * 100) / 100;
+    const tax = Math.round(amount * (finalTaxRate / 100) * 100) / 100;
+    return {
+      ...it,
+      quantity: qty,
+      wopQty: wop,
+      unitPrice: price,
+      amount,
+      tax,
+      total: Math.round((amount + tax) * 100) / 100
+    };
+  });
 
-    if (!isWOP) {
-      finalSubTotal = Math.round(processedItems.reduce((sum: number, it: any) => sum + it.amount, 0) * 100) / 100;
-      const disc = finalDiscount !== undefined ? finalDiscount : 0;
-      const taxableAmount = Math.max(0, finalSubTotal - disc);
-      finalTaxTotal = Math.round(taxableAmount * (finalTaxRate / 100) * 100) / 100;
-      const oc = finalOtherCharges !== undefined ? finalOtherCharges : 0;
-      finalGrandTotal = Math.round(taxableAmount + finalTaxTotal + oc);
-    } else {
-      finalSubTotal = 0;
-      finalTaxTotal = 0;
-      finalGrandTotal = 0;
-    }
-  } else if (finalSubTotal !== undefined && finalGrandTotal !== undefined) {
+  if (!isWOP) {
+    finalSubTotal = Math.round(processedItems.reduce((sum: number, it: any) => sum + it.amount, 0) * 100) / 100;
     const disc = finalDiscount !== undefined ? finalDiscount : 0;
     const taxableAmount = Math.max(0, finalSubTotal - disc);
-    finalTaxTotal = isWOP ? 0 : Math.round(taxableAmount * (finalTaxRate / 100) * 100) / 100;
+    finalTaxTotal = Math.round(taxableAmount * (finalTaxRate / 100) * 100) / 100;
+    const oc = finalOtherCharges !== undefined ? finalOtherCharges : 0;
+    finalGrandTotal = Math.round(taxableAmount + finalTaxTotal + oc);
+  } else {
+    finalSubTotal = 0;
+    finalTaxTotal = 0;
+    finalGrandTotal = 0;
   }
+} else if (finalSubTotal !== undefined && finalGrandTotal !== undefined) {
+  const disc = finalDiscount !== undefined ? finalDiscount : 0;
+  const taxableAmount = Math.max(0, finalSubTotal - disc);
+  finalTaxTotal = isWOP ? 0 : Math.round(taxableAmount * (finalTaxRate / 100) * 100) / 100;
+}
 
-  const isIntraState = (state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
-  let taxUpdate: any = {};
-  if (finalTaxTotal !== undefined) {
-    taxUpdate = {
-      tax_total: finalTaxTotal,
-      tax_rate: finalTaxRate,
-      gst1: isIntraState ? String(finalTaxTotal / 2) : null,
-      gst2: isIntraState ? String(finalTaxTotal / 2) : null,
-      igst: !isIntraState ? String(finalTaxTotal) : null,
-      gst1_per: isIntraState ? String(finalTaxRate / 2) : null,
-      gst2_per: isIntraState ? String(finalTaxRate / 2) : null,
-      igst_per: !isIntraState ? String(finalTaxRate) : null,
-    };
-  }
+const isIntraState = (state || '').toLowerCase().replace(/[^a-z]/g, '') === 'tamilnadu';
+let taxUpdate: any = {};
+if (finalTaxTotal !== undefined) {
+  taxUpdate = {
+    tax_total: finalTaxTotal,
+    tax_rate: finalTaxRate,
+    gst1: isIntraState ? String(finalTaxTotal / 2) : null,
+    gst2: isIntraState ? String(finalTaxTotal / 2) : null,
+    igst: !isIntraState ? String(finalTaxTotal) : null,
+    gst1_per: isIntraState ? String(finalTaxRate / 2) : null,
+    gst2_per: isIntraState ? String(finalTaxRate / 2) : null,
+    igst_per: !isIntraState ? String(finalTaxRate) : null,
+  };
+}
 
-  const user = req.user;
-  const finalCompanyId = user?.company_id ? String(user.company_id).toLowerCase() : null;
+const user = req.user;
+const finalCompanyId = user?.company_id ? String(user.company_id).toLowerCase() : null;
 
-  try {
-    const invoiceIdNum = parseInt(String(id));
+try {
+  const invoiceIdNum = parseInt(String(id));
 
-    const invoice = await withRetry(async () => {
-      return await prisma.$transaction(async (tx) => {
-        const oldInvoice = await (tx as any).legacyInvoice.findUnique({
-          where: { id: invoiceIdNum }
+  const invoice = await withRetry(async () => {
+    return await prisma.$transaction(async (tx) => {
+      const oldInvoice = await (tx as any).legacyInvoice.findUnique({
+        where: { id: invoiceIdNum }
+      });
+
+      if (!oldInvoice) {
+        throw new Error('Invoice not found');
+      }
+
+      // --- SERVER-SIDE INWARD QUANTITY VALIDATION ---
+      const effectiveInwardIdForValidation = inwardId !== undefined ? inwardId : oldInvoice.inward_id;
+      if (effectiveInwardIdForValidation && items && Array.isArray(items)) {
+        const inwardForValidation = await tx.inwardEntry.findUnique({
+          where: { id: String(effectiveInwardIdForValidation) }
         });
-
-        if (!oldInvoice) {
-          throw new Error('Invoice not found');
-        }
-
-        // --- SERVER-SIDE INWARD QUANTITY VALIDATION ---
-        const effectiveInwardIdForValidation = inwardId !== undefined ? inwardId : oldInvoice.inward_id;
-        if (effectiveInwardIdForValidation && items && Array.isArray(items)) {
-          const inwardForValidation = await tx.inwardEntry.findUnique({
-            where: { id: String(effectiveInwardIdForValidation) }
-          });
-          if (inwardForValidation && inwardForValidation.items_json) {
-            const inwardItemsForValidation = JSON.parse(inwardForValidation.items_json);
-            // Get billed qty from all OTHER invoices (exclude current being updated)
-            const searchIds = [String(effectiveInwardIdForValidation)];
-            if (inwardForValidation.inward_no) {
-              searchIds.push(String(inwardForValidation.inward_no));
-              searchIds.push(`inw_${inwardForValidation.inward_no}`);
-            }
-            const orConds: any[] = [{ inward_id: { in: searchIds } }];
-            if (inwardForValidation.inward_no && !isNaN(parseInt(String(inwardForValidation.inward_no), 10))) {
-              orConds.push({ inward_no: parseInt(String(inwardForValidation.inward_no), 10) });
-            }
-            if (inwardForValidation.dc_no && inwardForValidation.customer_id && !isNaN(parseInt(String(inwardForValidation.customer_id), 10))) {
-              orConds.push({
-                dc_no: String(inwardForValidation.dc_no).trim(),
-                customer_id: parseInt(String(inwardForValidation.customer_id), 10)
-              });
-            }
-            const otherInvsForValidation = await tx.legacyInvoice.findMany({
-              where: {
-                AND: [
-                  { id: { not: invoiceIdNum } },
-                  { OR: orConds }
-                ]
-              }
-            });
-            const billedByOthersSpecific = new Map<string, number>();
-            const billedByOthersGeneric = new Map<string, number>();
-            otherInvsForValidation.forEach((oi: any) => {
-              const oiItems = JSON.parse(oi.items_json || '[]');
-              oiItems.forEach((oiItem: any) => {
-                const d = String(oiItem.description || oiItem.item_name || '').toLowerCase().trim();
-                const p = String(oiItem.process || '').toLowerCase().trim();
-                const qty = (Number(oiItem.quantity || 0) + Number(oiItem.wopQty || 0));
-                if (qty <= 0) return;
-                if (p) {
-                  const k = getItemKey(d, p);
-                  billedByOthersSpecific.set(k, (billedByOthersSpecific.get(k) || 0) + qty);
-                } else if (d) {
-                  billedByOthersGeneric.set(d, (billedByOthersGeneric.get(d) || 0) + qty);
+        if (inwardForValidation && inwardForValidation.items_json) {
+          const inwardItemsForValidation = JSON.parse(inwardForValidation.items_json);
+          // Get billed qty from all OTHER invoices (exclude current being updated)
+          const orConds = buildInwardInvoiceOrConditions(inwardForValidation);
+          const targetCompanyId = (company_id || companyId || req.user?.company_id || inwardForValidation.company_id);
+          const rawOtherInvs = orConds.length > 0
+            ? await tx.legacyInvoice.findMany({
+                where: {
+                  AND: [
+                    { id: { not: invoiceIdNum } },
+                    { OR: orConds },
+                    ...(targetCompanyId ? [{ company_id: String(targetCompanyId) }] : [])
+                  ]
                 }
-              });
-            });
-
-            // Pool total inward quantities available
-            const inwardPoolSpecific = new Map<string, number>();
-            const inwardPoolGeneric = new Map<string, number>();
-            inwardItemsForValidation.forEach((ii: any) => {
-              const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
-              const p = String(ii.process || '').toLowerCase().trim();
-              const qty = Number(ii.quantity ?? ii.vendorWorkBalance ?? ii.billingBalance ?? 0);
+              })
+            : [];
+          const otherInvsForValidation = rawOtherInvs.filter((oi: any) => doesInvoiceMatchInward(oi, inwardForValidation));
+          const billedByOthersSpecific = new Map<string, number>();
+          const billedByOthersGeneric = new Map<string, number>();
+          otherInvsForValidation.forEach((oi: any) => {
+            const oiItems = JSON.parse(oi.items_json || '[]');
+            oiItems.forEach((oiItem: any) => {
+              const d = String(oiItem.description || oiItem.item_name || '').toLowerCase().trim();
+              const p = String(oiItem.process || '').toLowerCase().trim();
+              const qty = (Number(oiItem.quantity || 0) + Number(oiItem.wopQty || 0));
               if (qty <= 0) return;
               if (p) {
                 const k = getItemKey(d, p);
-                inwardPoolSpecific.set(k, (inwardPoolSpecific.get(k) || 0) + qty);
+                billedByOthersSpecific.set(k, (billedByOthersSpecific.get(k) || 0) + qty);
               } else if (d) {
-                inwardPoolGeneric.set(d, (inwardPoolGeneric.get(d) || 0) + qty);
+                billedByOthersGeneric.set(d, (billedByOthersGeneric.get(d) || 0) + qty);
               }
             });
+          });
 
-            // Sum up quantities of this invoice by key
-            const thisInvoiceTotals = new Map<string, { qty: number; desc: string; proc: string }>();
-            for (const newItem of items) {
-              const d = String(newItem.description || newItem.item_name || '').toLowerCase().trim();
-              const p = String(newItem.process || '').toLowerCase().trim();
-              const qty = Number(newItem.quantity || 0) + Number(newItem.wopQty || 0);
+          // Pool total inward quantities available
+          const inwardPoolSpecific = new Map<string, number>();
+          const inwardPoolGeneric = new Map<string, number>();
+          inwardItemsForValidation.forEach((ii: any) => {
+            const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
+            const p = String(ii.process || '').toLowerCase().trim();
+            const qty = Number(ii.quantity ?? ii.vendorWorkBalance ?? ii.billingBalance ?? 0);
+            if (qty <= 0) return;
+            if (p) {
               const k = getItemKey(d, p);
-              const existing = thisInvoiceTotals.get(k) || { qty: 0, desc: newItem.description || newItem.item_name || d, proc: newItem.process || p };
-              existing.qty += qty;
-              thisInvoiceTotals.set(k, existing);
+              inwardPoolSpecific.set(k, (inwardPoolSpecific.get(k) || 0) + qty);
+            } else if (d) {
+              inwardPoolGeneric.set(d, (inwardPoolGeneric.get(d) || 0) + qty);
             }
+          });
 
-            for (const [key, itemData] of thisInvoiceTotals.entries()) {
-              const d = getGenericKey(itemData.desc);
-              const p = String(itemData.proc || '').toLowerCase().trim();
-              const totalInward = (p && inwardPoolSpecific.has(key)) ? (inwardPoolSpecific.get(key) || 0) : (inwardPoolGeneric.get(d) || 0);
-              const alreadyBilledOthers = (p && billedByOthersSpecific.has(key)) ? (billedByOthersSpecific.get(key) || 0) : (billedByOthersGeneric.get(d) || 0);
-              const maxAllowed = totalInward - alreadyBilledOthers;
-              if (totalInward > 0 && itemData.qty > maxAllowed + 0.5) {
-                const displayName = itemData.proc ? `${itemData.desc} (${itemData.proc})` : itemData.desc;
-                throw new Error(`Total quantity for "${displayName}" (${itemData.qty}) exceeds the maximum available balance (${maxAllowed}). Please reduce the quantity.`);
-              }
+          // Sum up quantities of this invoice by key
+          const thisInvoiceTotals = new Map<string, { qty: number; desc: string; proc: string }>();
+          for (const newItem of items) {
+            const d = String(newItem.description || newItem.item_name || '').toLowerCase().trim();
+            const p = String(newItem.process || '').toLowerCase().trim();
+            const qty = Number(newItem.quantity || 0) + Number(newItem.wopQty || 0);
+            const k = getItemKey(d, p);
+            const existing = thisInvoiceTotals.get(k) || { qty: 0, desc: newItem.description || newItem.item_name || d, proc: newItem.process || p };
+            existing.qty += qty;
+            thisInvoiceTotals.set(k, existing);
+          }
+
+          for (const [key, itemData] of thisInvoiceTotals.entries()) {
+            const d = getGenericKey(itemData.desc);
+            const p = String(itemData.proc || '').toLowerCase().trim();
+            const totalInward = (p && inwardPoolSpecific.has(key)) ? (inwardPoolSpecific.get(key) || 0) : (inwardPoolGeneric.get(d) || 0);
+            const alreadyBilledOthers = (p && billedByOthersSpecific.has(key)) ? (billedByOthersSpecific.get(key) || 0) : (billedByOthersGeneric.get(d) || 0);
+            const maxAllowed = totalInward - alreadyBilledOthers;
+            if (totalInward > 0 && itemData.qty > maxAllowed + 0.5) {
+              const displayName = itemData.proc ? `${itemData.desc} (${itemData.proc})` : itemData.desc;
+              throw new Error(`Total quantity for "${displayName}" (${itemData.qty}) exceeds the maximum available balance (${maxAllowed}). Please reduce the quantity.`);
             }
           }
         }
-        // --- END VALIDATION ---
+      }
+      // --- END VALIDATION ---
 
-        const updatedInvoice = await (tx as any).legacyInvoice.update({
-          where: { id: invoiceIdNum },
-          data: {
-            invoice_date: date ? new Date(date) : undefined,
-            due_date: dueDate ? new Date(dueDate) : undefined,
-            customer_id: customerId ? parseInt(String(customerId)) : undefined,
-            customer_name: customerName,
-            address,
-            total: finalSubTotal !== undefined ? String(finalSubTotal) : undefined,
-            sub_total: finalSubTotal !== undefined ? finalSubTotal : undefined,
-            grand_total: finalGrandTotal !== undefined ? String(finalGrandTotal) : undefined,
-            discount: discount !== undefined ? String(discount) : undefined,
-            other_charges: other_charges !== undefined ? parseFloat(String(other_charges)) : undefined,
-            other_charges_desc: other_charges_desc !== undefined ? String(other_charges_desc) : undefined,
-            items_json: processedItems ? JSON.stringify(processedItems) : (items ? JSON.stringify(items) : undefined),
-            bill_type: billType === 'With Process' ? 'with_process' :
-              billType === 'Without Process' ? 'without_process' :
-                billType === 'Both' ? 'both' : billType,
-            inward_id: inwardId ? String(inwardId) : undefined,
-            po_no: req.body.po_no || req.body.poNo,
-            po_date: (req.body.po_date || req.body.poDate) ? new Date(req.body.po_date || req.body.poDate) : undefined,
-            dc_no: req.body.dc_no || req.body.dcNo,
-            dc_date: (req.body.dc_date || req.body.dcDate) ? new Date(req.body.dc_date || req.body.dcDate) : undefined,
-            shipping_name: shippingName || shipping_name !== undefined ? (shippingName || shipping_name) : undefined,
-            shipping_address: shippingAddress || shipping_address !== undefined ? (shippingAddress || shipping_address) : undefined,
-            shipping_state: shippingState || shipping_state !== undefined ? (shippingState || shipping_state) : undefined,
-            shipping_gstin: shippingGstin || shipping_gstin !== undefined ? (shippingGstin || shipping_gstin) : undefined,
-            status: status?.toUpperCase(),
-            gstin: gstin,
-            state: state,
-            notes: notes,
-            ...taxUpdate
-          },
-          include: { customer: true }
-        });
-
-        // Smart Status Update for Inward if linked
-        const effectiveInwardId = inwardId !== undefined ? inwardId : updatedInvoice.inward_id;
-            // DUAL-COMPLETION STATUS UPDATE
-            const inwardIdStr = String(effectiveInwardId);
-            const allInvoices = await tx.legacyInvoice.findMany({ where: { inward_id: inwardIdStr } });
-            const allOutwards = await tx.outwardEntry.findMany({ where: { inward_id: inwardIdStr } });
-            
-            const invoicedSpecific = new Map<string, number>();
-            const invoicedGeneric = new Map<string, number>();
-            const dispatchedSpecific = new Map<string, number>();
-            const dispatchedGeneric = new Map<string, number>();
-
-            allInvoices.forEach((inv: any) => {
-              const invItems = JSON.parse(inv.items_json || '[]');
-              invItems.forEach((ii: any) => {
-                const qty = (parseFloat(ii.qty || ii.quantity || '0') + parseFloat(ii.wopQty || ii.wop_qty || '0'));
-                if (qty <= 0) return;
-                const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
-                const p = String(ii.process || '').toLowerCase().trim();
-                if (p) {
-                  invoicedSpecific.set(getItemKey(d, p), (invoicedSpecific.get(getItemKey(d, p)) || 0) + qty);
-                } else if (d) {
-                  invoicedGeneric.set(d, (invoicedGeneric.get(d) || 0) + qty);
-                }
-              });
-            });
-
-            allOutwards.forEach((ow: any) => {
-              const owItems = JSON.parse(ow.items_json || '[]');
-              owItems.forEach((oi: any) => {
-                if (ow.party_type !== 'vendor') {
-                  const qty = parseFloat(oi.quantity || oi.qty || '0');
-                  if (qty <= 0) return;
-                  const d = String(oi.description || oi.item_name || '').toLowerCase().trim();
-                  const p = String(oi.process || '').toLowerCase().trim();
-                  if (p) {
-                    dispatchedSpecific.set(getItemKey(d, p), (dispatchedSpecific.get(getItemKey(d, p)) || 0) + qty);
-                  } else if (d) {
-                    dispatchedGeneric.set(d, (dispatchedGeneric.get(d) || 0) + qty);
-                  }
-                }
-              });
-            });
-
-            let allBilled = true;
-            let allDispatched = true;
-
-            // Note: we need originalItems here. In updateInvoice, it might be missing if not fetched.
-            const entry = await tx.inwardEntry.findUnique({ where: { id: inwardIdStr } });
-            if (entry) {
-              const originalItems = JSON.parse(entry.items_json || '[]');
-
-              originalItems.forEach((item: any) => {
-                const original = parseFloat(item.quantity || item.qty || '0');
-                const d = String(item.description || item.item_name || '').toLowerCase().trim();
-                const p = String(item.process || '').toLowerCase().trim();
-                const billed = consumeFromPools(invoicedSpecific, invoicedGeneric, original, d, p);
-                const dispatched = consumeFromPools(dispatchedSpecific, dispatchedGeneric, original, d, p);
-                if (billed < original - 0.5) allBilled = false;
-                if (dispatched < original - 0.5) allDispatched = false;
-              });
-
-              await tx.inwardEntry.update({
-                where: { id: inwardIdStr },
-                data: { status: (allBilled && allDispatched) ? 'completed' : 'pending' }
-              });
-            }
-
-        // --- UPDATE LEDGER ENTRIES FOR INVOICE ---
-        await (tx.ledgerEntry as any).deleteMany({
-          where: {
-            reference_id: String(updatedInvoice.id),
-            vch_type: 'INVOICE'
-          }
-        });
-
-        const actualGrandTotal = finalGrandTotal !== undefined ? finalGrandTotal : parseFloat(String(updatedInvoice.grand_total || '0').replace(/[^\d.]/g, ''));
-        const actualCustomerId = customerId !== undefined ? customerId : updatedInvoice.customer_id;
-        const actualCustomerName = customerName !== undefined ? customerName : updatedInvoice.customer_name;
-        const actualDate = date ? new Date(date) : updatedInvoice.invoice_date;
-
-        const entriesToCreate: any[] = [];
-        const inward = effectiveInwardId ? await tx.inwardEntry.findUnique({ where: { id: String(effectiveInwardId) } }) : null;
-
-        // 1. Logic for Vendor Invoices (Payables)
-        if (inward && inward.party_type === 'vendor' && inward.vendor_id) {
-          const vendLastEntry = await (tx.ledgerEntry as any).findFirst({
-            where: {
-              party_id: String(inward.vendor_id),
-              company_id: finalCompanyId ? String(finalCompanyId) : undefined
-            },
-            orderBy: { created_at: 'desc' }
-          });
-          const vendLastBal = vendLastEntry ? (vendLastEntry.balance || 0) : 0;
-          const vendLastNum = parseFloat(String(vendLastBal)) || 0;
-          const vendNewBal = vendLastNum + actualGrandTotal;
-
-          entriesToCreate.push({
-            id: crypto.randomUUID(),
-            party_id: String(inward.vendor_id),
-            party_name: inward.vendor_name || 'Unknown Vendor',
-            party_type: 'vendor',
-            company_id: finalCompanyId ? String(finalCompanyId) : null,
-            date: actualDate ? new Date(actualDate) : new Date(),
-            vch_type: 'INVOICE',
-            vch_no: String(updatedInvoice.invoice_no || updatedInvoice.id),
-            type: 'credit',
-            amount: actualGrandTotal,
-            balance: vendNewBal,
-            description: `Job Work Charge (Updated) (Inward: ${inward.inward_no}): Invoice ${updatedInvoice.invoice_no || updatedInvoice.id}`,
-            reference_id: String(updatedInvoice.id)
-          });
-        } 
-        // 2. Logic for Customer Invoices (Receivables)
-        else if (actualCustomerId && actualGrandTotal > 0) {
-          const custLastEntry = await (tx.ledgerEntry as any).findFirst({
-            where: {
-              party_id: String(actualCustomerId),
-              company_id: finalCompanyId ? String(finalCompanyId) : undefined
-            },
-            orderBy: { created_at: 'desc' }
-          });
-          const custLastBal = custLastEntry ? (custLastEntry.balance || 0) : 0;
-          const custLastNum = parseFloat(String(custLastBal)) || 0;
-          const custNewBal = custLastNum + actualGrandTotal;
-
-          entriesToCreate.push({
-            id: crypto.randomUUID(),
-            party_id: String(actualCustomerId),
-            party_name: actualCustomerName || 'Unknown Customer',
-            party_type: 'customer',
-            company_id: finalCompanyId ? String(finalCompanyId) : null,
-            date: actualDate ? new Date(actualDate) : new Date(),
-            vch_type: 'INVOICE',
-            vch_no: String(updatedInvoice.invoice_no || updatedInvoice.id),
-            type: 'debit',
-            amount: actualGrandTotal,
-            balance: custNewBal,
-            description: `Sales Invoice (Updated): ${updatedInvoice.invoice_no || updatedInvoice.id}`,
-            reference_id: String(updatedInvoice.id)
-          });
-        }
-
-        for (const entryData of entriesToCreate) {
-          await (tx.ledgerEntry as any).create({ data: entryData });
-        }
-
-        return updatedInvoice;
-      }, {
-        maxWait: 15000,
-        timeout: 45000
+      const updatedInvoice = await (tx as any).legacyInvoice.update({
+        where: { id: invoiceIdNum },
+        data: {
+          invoice_date: date ? new Date(date) : undefined,
+          due_date: dueDate ? new Date(dueDate) : undefined,
+          customer_id: customerId ? parseInt(String(customerId)) : undefined,
+          customer_name: customerName,
+          address,
+          total: finalSubTotal !== undefined ? String(finalSubTotal) : undefined,
+          sub_total: finalSubTotal !== undefined ? finalSubTotal : undefined,
+          grand_total: finalGrandTotal !== undefined ? String(finalGrandTotal) : undefined,
+          discount: discount !== undefined ? String(discount) : undefined,
+          other_charges: other_charges !== undefined ? parseFloat(String(other_charges)) : undefined,
+          other_charges_desc: other_charges_desc !== undefined ? String(other_charges_desc) : undefined,
+          items_json: processedItems ? JSON.stringify(processedItems) : (items ? JSON.stringify(items) : undefined),
+          bill_type: billType === 'With Process' ? 'with_process' :
+            billType === 'Without Process' ? 'without_process' :
+              billType === 'Both' ? 'both' : billType,
+          inward_id: inwardId ? String(inwardId) : undefined,
+          po_no: req.body.po_no || req.body.poNo,
+          po_date: (req.body.po_date || req.body.poDate) ? new Date(req.body.po_date || req.body.poDate) : undefined,
+          dc_no: req.body.dc_no || req.body.dcNo,
+          dc_date: (req.body.dc_date || req.body.dcDate) ? new Date(req.body.dc_date || req.body.dcDate) : undefined,
+          shipping_name: shippingName || shipping_name !== undefined ? (shippingName || shipping_name) : undefined,
+          shipping_address: shippingAddress || shipping_address !== undefined ? (shippingAddress || shipping_address) : undefined,
+          shipping_state: shippingState || shipping_state !== undefined ? (shippingState || shipping_state) : undefined,
+          shipping_gstin: shippingGstin || shipping_gstin !== undefined ? (shippingGstin || shipping_gstin) : undefined,
+          status: status?.toUpperCase(),
+          gstin: gstin,
+          state: state,
+          notes: notes,
+          ...taxUpdate
+        },
+        include: { customer: true }
       });
-    }, 3, 2000);
 
-    // Logging Audit
-    await logAudit({
-      action: 'UPDATE',
-      entity: 'Invoice',
-      entity_id: String(id),
-      user_id: (req as any).user?.id || 'unknown',
-      user_name: (req as any).user?.name || 'Unknown User',
-      company_id: (req as any).user?.company_id,
-      details: { invoice_no: invoice.invoice_no, status, grandTotal, date }
+      // Smart Status Update for Inward if linked
+      const effectiveInwardId = inwardId !== undefined ? inwardId : updatedInvoice.inward_id;
+      // DUAL-COMPLETION STATUS UPDATE
+      if (effectiveInwardId) {
+        const inwardIdStr = String(effectiveInwardId);
+        const entry = await tx.inwardEntry.findUnique({ where: { id: inwardIdStr } });
+        if (entry) {
+          const targetCompanyId = (company_id || companyId || req.user?.company_id || entry.company_id || updatedInvoice.company_id);
+          const searchIds = [inwardIdStr];
+          if (entry.inward_no) {
+            searchIds.push(String(entry.inward_no));
+            searchIds.push(`inw_${entry.inward_no}`);
+          }
+          const invoiceOr = buildInwardInvoiceOrConditions(entry);
+          const invWhere: any = { OR: invoiceOr };
+          if (targetCompanyId) invWhere.company_id = String(targetCompanyId);
+          const outWhere: any = {
+            OR: [
+              { inward_id: { in: searchIds } },
+              { inward_no: { in: searchIds } }
+            ]
+          };
+          if (targetCompanyId) outWhere.company_id = String(targetCompanyId);
+          const rawAllInvoices = invoiceOr.length > 0 ? await tx.legacyInvoice.findMany({ where: invWhere }) : [];
+          const allInvoices = rawAllInvoices.filter((inv: any) => doesInvoiceMatchInward(inv, entry));
+          const allOutwards = await tx.outwardEntry.findMany({ where: outWhere });
+
+          const originalItems = JSON.parse(entry.items_json || '[]');
+          const balanceItems = calculateInwardItemBalances(originalItems, allInvoices, allOutwards, []);
+          const allBilled = balanceItems.every((it: any) => (it.billingBalance || 0) <= 0.5);
+          const allDispatched = balanceItems.every((it: any) => (it.dispatchBalance || 0) <= 0.5);
+
+          await tx.inwardEntry.update({
+            where: { id: inwardIdStr },
+            data: { status: (allBilled && allDispatched) ? 'completed' : 'pending' }
+          });
+        }
+      }
+
+      // --- UPDATE LEDGER ENTRIES FOR INVOICE ---
+      await (tx.ledgerEntry as any).deleteMany({
+        where: {
+          reference_id: String(updatedInvoice.id),
+          vch_type: 'INVOICE'
+        }
+      });
+
+      const actualGrandTotal = finalGrandTotal !== undefined ? finalGrandTotal : parseFloat(String(updatedInvoice.grand_total || '0').replace(/[^\d.]/g, ''));
+      const actualCustomerId = customerId !== undefined ? customerId : updatedInvoice.customer_id;
+      const actualCustomerName = customerName !== undefined ? customerName : updatedInvoice.customer_name;
+      const actualDate = date ? new Date(date) : updatedInvoice.invoice_date;
+
+      const entriesToCreate: any[] = [];
+      const inward = effectiveInwardId ? await tx.inwardEntry.findUnique({ where: { id: String(effectiveInwardId) } }) : null;
+
+      // 1. Logic for Vendor Invoices (Payables)
+      if (inward && inward.party_type === 'vendor' && inward.vendor_id) {
+        const vendLastEntry = await (tx.ledgerEntry as any).findFirst({
+          where: {
+            party_id: String(inward.vendor_id),
+            company_id: finalCompanyId ? String(finalCompanyId) : undefined
+          },
+          orderBy: { created_at: 'desc' }
+        });
+        const vendLastBal = vendLastEntry ? (vendLastEntry.balance || 0) : 0;
+        const vendLastNum = parseFloat(String(vendLastBal)) || 0;
+        const vendNewBal = vendLastNum + actualGrandTotal;
+
+        entriesToCreate.push({
+          id: crypto.randomUUID(),
+          party_id: String(inward.vendor_id),
+          party_name: inward.vendor_name || 'Unknown Vendor',
+          party_type: 'vendor',
+          company_id: finalCompanyId ? String(finalCompanyId) : null,
+          date: actualDate ? new Date(actualDate) : new Date(),
+          vch_type: 'INVOICE',
+          vch_no: String(updatedInvoice.invoice_no || updatedInvoice.id),
+          type: 'credit',
+          amount: actualGrandTotal,
+          balance: vendNewBal,
+          description: `Job Work Charge (Updated) (Inward: ${inward.inward_no}): Invoice ${updatedInvoice.invoice_no || updatedInvoice.id}`,
+          reference_id: String(updatedInvoice.id)
+        });
+      }
+      // 2. Logic for Customer Invoices (Receivables)
+      else if (actualCustomerId && actualGrandTotal > 0) {
+        const custLastEntry = await (tx.ledgerEntry as any).findFirst({
+          where: {
+            party_id: String(actualCustomerId),
+            company_id: finalCompanyId ? String(finalCompanyId) : undefined
+          },
+          orderBy: { created_at: 'desc' }
+        });
+        const custLastBal = custLastEntry ? (custLastEntry.balance || 0) : 0;
+        const custLastNum = parseFloat(String(custLastBal)) || 0;
+        const custNewBal = custLastNum + actualGrandTotal;
+
+        entriesToCreate.push({
+          id: crypto.randomUUID(),
+          party_id: String(actualCustomerId),
+          party_name: actualCustomerName || 'Unknown Customer',
+          party_type: 'customer',
+          company_id: finalCompanyId ? String(finalCompanyId) : null,
+          date: actualDate ? new Date(actualDate) : new Date(),
+          vch_type: 'INVOICE',
+          vch_no: String(updatedInvoice.invoice_no || updatedInvoice.id),
+          type: 'debit',
+          amount: actualGrandTotal,
+          balance: custNewBal,
+          description: `Sales Invoice (Updated): ${updatedInvoice.invoice_no || updatedInvoice.id}`,
+          reference_id: String(updatedInvoice.id)
+        });
+      }
+
+      for (const entryData of entriesToCreate) {
+        await (tx.ledgerEntry as any).create({ data: entryData });
+      }
+
+      // Auto-sync Price Fixings from Invoice items
+      const effectiveItems = items && Array.isArray(items) ? items : (processedItems || []);
+      await syncPriceFixingsFromInvoice(
+        tx,
+        actualCustomerId,
+        actualCustomerName,
+        finalCompanyId,
+        effectiveItems
+      );
+
+      return updatedInvoice;
+    }, {
+      maxWait: 15000,
+      timeout: 45000
     });
+  }, 3, 2000);
 
-    res.json(invoice);
-  } catch (error: any) {
-    res.status(500).json({ error: 'Failed to update invoice', detail: error.message });
-  }
+  // Logging Audit
+  await logAudit({
+    action: 'UPDATE',
+    entity: 'Invoice',
+    entity_id: String(id),
+    user_id: (req as any).user?.id || 'unknown',
+    user_name: (req as any).user?.name || 'Unknown User',
+    company_id: (req as any).user?.company_id,
+    details: { invoice_no: invoice.invoice_no, status, grandTotal, date }
+  });
+
+  res.json(invoice);
+} catch (error: any) {
+  res.status(500).json({ error: 'Failed to update invoice', detail: error.message });
+}
 };
 
 export const deleteInvoice = async (req: AuthRequest, res: Response) => {
@@ -1485,6 +1495,9 @@ export const deleteInvoice = async (req: AuthRequest, res: Response) => {
       await (tx as any).legacyInvoice.delete({
         where: { id: parseInt(String(id)) }
       });
+    }, {
+      maxWait: 15000,
+      timeout: 45000
     });
 
     // Logging Audit
@@ -1512,14 +1525,14 @@ export const getNextNumbers = async (req: AuthRequest, res: Response) => {
 
   try {
     const lastInv = await (prisma as any).legacyInvoice.findFirst({
-      where: { 
+      where: {
         company_id: String(companyId),
         invoice_no: { not: null }
       },
       orderBy: { invoice_no: 'desc' }
     });
     const lastDel = await (prisma as any).legacyInvoice.findFirst({
-      where: { 
+      where: {
         company_id: String(companyId),
         delivery_no: { not: null, lt: 9000 },
         bill_type: { in: ['without_process', 'both', 'Without Process', 'Both'] }

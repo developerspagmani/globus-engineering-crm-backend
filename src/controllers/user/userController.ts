@@ -64,6 +64,7 @@ export const createUser = async (req: AuthRequest, res: Response) => {
   // console.log('BACKEND: createUser request data:', { name, email, role, assigned_area, permissionsCount: modulePermsToSave?.length });
 
   try {
+    const targetCompanyId = company_id || req.user?.company_id || (req.user as any)?.companyId;
     const user = await prisma.user.create({
       data: {
         id: crypto.randomUUID(),
@@ -71,7 +72,7 @@ export const createUser = async (req: AuthRequest, res: Response) => {
         email,
         password,
         role,
-        company_id: company_id || 'comp_globus',
+        company_id: targetCompanyId ? String(targetCompanyId) : null,
         assigned_area,
         permissions: JSON.stringify(legacyPermsToSave),
         module_permissions: JSON.stringify(modulePermsToSave || [])

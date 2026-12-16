@@ -40,7 +40,6 @@ export const getLedgerEntries = async (req: AuthRequest, res: Response) => {
         where.AND.push({
           OR: [
             { party_type: 'customer' },
-            { party_type: null },
             { party_type: '' }
           ]
         });

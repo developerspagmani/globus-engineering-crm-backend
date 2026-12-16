@@ -238,19 +238,21 @@ export const createVoucher = async (req: AuthRequest, res: Response) => {
 
             let invoices: any[] = [];
             if (exactIds.length > 0) {
+              const exactWhere: any = { id: { in: exactIds } };
+              if (finalCompanyId) exactWhere.company_id = String(finalCompanyId);
               invoices = await (tx as any).legacyInvoice.findMany({
-                where: {
-                  id: { in: exactIds }
-                }
+                where: exactWhere
               });
             } else {
+              const numWhere: any = {
+                OR: [
+                  { invoice_no: { in: invNumsAsInts } },
+                  { dc_no: { in: invNumbers } }
+                ]
+              };
+              if (finalCompanyId) numWhere.company_id = String(finalCompanyId);
               invoices = await (tx as any).legacyInvoice.findMany({
-                where: {
-                  OR: [
-                    { invoice_no: { in: invNumsAsInts } },
-                    { dc_no: { in: invNumbers } }
-                  ]
-                }
+                where: numWhere
               });
             }
 
@@ -562,21 +564,24 @@ const revertInvoicesForVoucher = async (tx: any, voucher: any) => {
         ? oldItems.map((i: any) => parseInt(String(i.id).replace(/\D/g, ''), 10)).filter((n: number) => !isNaN(n))
         : [];
 
+      const voucherCompId = voucher.company_id || (voucher as any).companyId;
       let invoices: any[] = [];
       if (exactIds.length > 0) {
+        const revertExactWhere: any = { id: { in: exactIds } };
+        if (voucherCompId) revertExactWhere.company_id = String(voucherCompId);
         invoices = await (tx as any).legacyInvoice.findMany({
-          where: {
-            id: { in: exactIds }
-          }
+          where: revertExactWhere
         });
       } else {
+        const revertNumWhere: any = {
+          OR: [
+            { invoice_no: { in: invNumsAsInts } },
+            { dc_no: { in: invNumbers } }
+          ]
+        };
+        if (voucherCompId) revertNumWhere.company_id = String(voucherCompId);
         invoices = await (tx as any).legacyInvoice.findMany({
-          where: {
-            OR: [
-              { invoice_no: { in: invNumsAsInts } },
-              { dc_no: { in: invNumbers } }
-            ]
-          }
+          where: revertNumWhere
         });
       }
 
@@ -615,7 +620,9 @@ const revertInvoicesForVoucher = async (tx: any, voucher: any) => {
 
 export const updateVoucher = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
-  const { voucher_no, date, type, party_id, party_name, party_type, amount, payment_mode, reference_no, cheque_no, description, status, tds_amount, tdsAmount, others_amount, othersAmount, inward_id, inward_no, items } = req.body;
+  const { voucher_no, date, type, party_id, party_name, party_type, amount, payment_mode, reference_no, cheque_no, description, status, tds_amount, tdsAmount, others_amount, othersAmount, inward_id, inward_no, items, company_id, companyId } = req.body;
+  const user = req.user;
+  const finalCompanyId = company_id || companyId || user?.company_id || (user as any)?.companyId;
 
   try {
     const result = await withRetry(async () => {
@@ -669,19 +676,21 @@ export const updateVoucher = async (req: AuthRequest, res: Response) => {
 
             let invoices: any[] = [];
             if (exactIds.length > 0) {
+              const exactWhere: any = { id: { in: exactIds } };
+              if (finalCompanyId) exactWhere.company_id = String(finalCompanyId);
               invoices = await (tx as any).legacyInvoice.findMany({
-                where: {
-                  id: { in: exactIds }
-                }
+                where: exactWhere
               });
             } else {
+              const numWhere: any = {
+                OR: [
+                  { invoice_no: { in: invNumsAsInts } },
+                  { dc_no: { in: invNumbers } }
+                ]
+              };
+              if (finalCompanyId) numWhere.company_id = String(finalCompanyId);
               invoices = await (tx as any).legacyInvoice.findMany({
-                where: {
-                  OR: [
-                    { invoice_no: { in: invNumsAsInts } },
-                    { dc_no: { in: invNumbers } }
-                  ]
-                }
+                where: numWhere
               });
             }
 

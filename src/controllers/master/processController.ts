@@ -1,9 +1,12 @@
 import { Request, Response } from 'express';
 import prisma from '../../config/prisma';
 import crypto from 'crypto';
+import { AuthRequest } from '../../middleware/authMiddleware';
 
-export const getProcesses = async (req: Request, res: Response) => {
+export const getProcesses = async (req: AuthRequest, res: Response) => {
   const queryCompanyId = (req.query.companyId || req.query.company_id) as string;
+  const user = req.user;
+  const effectiveCompanyId = user?.role === 'super_admin' ? (queryCompanyId || user?.company_id) : (user?.company_id || queryCompanyId);
 
   // Pagination & Filter Params
   const page = parseInt(req.query.page as string) || 1;
@@ -18,12 +21,12 @@ export const getProcesses = async (req: Request, res: Response) => {
       AND: []
     };
 
-    if (queryCompanyId) {
+    if (effectiveCompanyId) {
       where.AND.push({
         OR: [
-          { company_id: String(queryCompanyId) },
-          { company_id: String(queryCompanyId).toLowerCase() },
-          { company_id: String(queryCompanyId).toUpperCase() }
+          { company_id: String(effectiveCompanyId) },
+          { company_id: String(effectiveCompanyId).toLowerCase() },
+          { company_id: String(effectiveCompanyId).toUpperCase() }
         ]
       });
     }

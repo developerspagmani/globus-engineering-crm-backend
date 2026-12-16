@@ -22,11 +22,16 @@ export const getAllPurchaseBills = async (req: AuthRequest, res: Response) => {
   const invoiceNo = (req.query.invoiceNo as string || req.query.invoice_no as string || '').trim();
   const dcNo = (req.query.dcNo as string || req.query.dc_no as string || req.query.challan as string || '').trim();
   const gstTin = (req.query.gstTin as string || req.query.gst_tin as string || req.query.gstin as string || '').trim();
+  const statusFilter = (req.query.status as string || '').trim().toUpperCase();
 
   try {
     const where: any = {
       AND: []
     };
+
+    if (statusFilter && statusFilter !== 'ALL') {
+      where.AND.push({ status: statusFilter });
+    }
 
     if (companyId) {
       where.AND.push({
@@ -146,6 +151,9 @@ export const getAllPurchaseBills = async (req: AuthRequest, res: Response) => {
         roundOff: pb.round_off,
         tds: pb.tds,
         grandTotal: pb.grand_total > 0 ? pb.grand_total : ((pb.amount || 0) + (pb.cgst || 0) + (pb.sgst || 0) + (pb.igst || 0) + (pb.round_off || 0) - (pb.tds || 0)),
+        description: (pb as any).description || '',
+        paymentMode: (pb as any).payment_mode || 'Cash',
+        status: (pb as any).status || 'PAID',
         company_id: pb.company_id,
         vendorId: pb.vendor_id,
         customerId: pb.customer_id
@@ -258,15 +266,35 @@ export const createPurchaseBill = async (req: AuthRequest, res: Response) => {
     roundOff,
     tds,
     vendorId,
-    customerId
+    customerId,
+    description,
+    paymentMode,
+    payment_mode,
+    status
   } = req.body;
 
-  if (!receivedDate || !companyName || !invoiceNo) {
+  if (!receivedDate || !companyName || !invoiceNo || !String(invoiceNo).trim()) {
     res.status(400).json({ error: 'Received Date, Company Name, and Invoice Number are required' });
     return;
   }
 
+  const cleanInvoiceNo = String(invoiceNo).trim();
+
   try {
+    const duplicate = await prisma.purchaseBill.findFirst({
+      where: {
+        company_id: String(companyId),
+        invoice_no: cleanInvoiceNo
+      },
+      select: { id: true, invoice_no: true }
+    });
+    if (duplicate) {
+      res.status(409).json({
+        error: `Invoice number "${cleanInvoiceNo}" already exists in Purchase Billing.`
+      });
+      return;
+    }
+
     const cleanQty = parseFloat(String(qty || '0')) || 0;
     const cleanAmount = parseFloat(String(amount || '0')) || 0;
     const cleanCgst = parseFloat(String(cgst || '0')) || 0;
@@ -280,14 +308,18 @@ export const createPurchaseBill = async (req: AuthRequest, res: Response) => {
       ? (parseFloat(String(req.body.grandTotal)) || 0)
       : (cleanAmount + cleanCgst + cleanSgst + cleanIgst + cleanRoundOff - cleanTds);
 
-    const newBill = await prisma.purchaseBill.create({
+    const finalStatus = String(status || 'PAID').toUpperCase() === 'UNPAID' ? 'UNPAID' : 'PAID';
+    const finalPaymentMode = paymentMode || payment_mode || (finalStatus === 'UNPAID' ? 'Credit/Unpaid' : 'Cash');
+    const finalDesc = description ? String(description) : '';
+
+    const newBill = await (prisma.purchaseBill as any).create({
       data: {
         id: crypto.randomUUID(),
         received_date: new Date(receivedDate),
         company_name: companyName,
         gst_tin: gstTin || null,
         dc_no: dcNo || null,
-        invoice_no: invoiceNo,
+        invoice_no: cleanInvoiceNo,
         sac: sac || null,
         qty: cleanQty,
         amount: cleanAmount,
@@ -299,9 +331,43 @@ export const createPurchaseBill = async (req: AuthRequest, res: Response) => {
         grand_total: cleanGrandTotal,
         company_id: String(companyId),
         vendor_id: vendorId || null,
-        customer_id: customerId || null
+        customer_id: customerId || null,
+        description: finalDesc,
+        payment_mode: finalPaymentMode,
+        status: finalStatus
       }
     });
+
+    // Auto-sync with Ledger (DEBIT entry ONLY if status is PAID)
+    if (finalStatus === 'PAID') {
+      try {
+        const partyId = vendorId || customerId || companyName.trim();
+        const ledgerDesc = finalDesc 
+          ? `${finalDesc} - Paid via ${finalPaymentMode} (Bill #${cleanInvoiceNo})`
+          : `Purchase Bill: ${cleanInvoiceNo} - ${finalPaymentMode}`;
+
+        await (prisma.ledgerEntry as any).create({
+          data: {
+            id: crypto.randomUUID(),
+            party_id: String(partyId),
+            party_name: companyName,
+            party_type: 'vendor',
+            company_id: String(companyId),
+            date: new Date(receivedDate),
+            type: 'debit',
+            amount: cleanGrandTotal,
+            balance: 0,
+            description: ledgerDesc,
+            reference_id: String(newBill.id),
+            vch_type: 'PURCHASE',
+            vch_no: cleanInvoiceNo,
+            status: 'PAID'
+          }
+        });
+      } catch (ledgerErr: any) {
+        console.warn('Notice: Ledger sync for purchase bill:', ledgerErr.message);
+      }
+    }
 
     res.status(201).json({
       id: newBill.id,
@@ -319,6 +385,9 @@ export const createPurchaseBill = async (req: AuthRequest, res: Response) => {
       roundOff: newBill.round_off,
       tds: newBill.tds,
       grandTotal: newBill.grand_total,
+      description: (newBill as any).description,
+      paymentMode: (newBill as any).payment_mode,
+      status: (newBill as any).status,
       company_id: newBill.company_id,
       vendorId: newBill.vendor_id,
       customerId: newBill.customer_id
@@ -346,7 +415,11 @@ export const updatePurchaseBill = async (req: AuthRequest, res: Response) => {
     roundOff,
     tds,
     vendorId,
-    customerId
+    customerId,
+    description,
+    paymentMode,
+    payment_mode,
+    status
   } = req.body;
 
   try {
@@ -354,6 +427,29 @@ export const updatePurchaseBill = async (req: AuthRequest, res: Response) => {
     if (!existing) {
       res.status(404).json({ error: 'Purchase bill not found' });
       return;
+    }
+
+    const cleanInvoiceNo = invoiceNo !== undefined ? String(invoiceNo).trim() : existing.invoice_no;
+    if (!cleanInvoiceNo) {
+      res.status(400).json({ error: 'Invoice Number is required' });
+      return;
+    }
+
+    if (invoiceNo !== undefined) {
+      const duplicate = await prisma.purchaseBill.findFirst({
+        where: {
+          company_id: existing.company_id,
+          invoice_no: cleanInvoiceNo,
+          NOT: { id }
+        },
+        select: { id: true, invoice_no: true }
+      });
+      if (duplicate) {
+        res.status(409).json({
+          error: `Invoice number "${cleanInvoiceNo}" already exists in Purchase Billing.`
+        });
+        return;
+      }
     }
 
     const cleanQty = qty !== undefined ? (parseFloat(String(qty || '0')) || 0) : existing.qty;
@@ -369,14 +465,18 @@ export const updatePurchaseBill = async (req: AuthRequest, res: Response) => {
       ? (parseFloat(String(req.body.grandTotal)) || 0)
       : (cleanAmount + cleanCgst + cleanSgst + cleanIgst + cleanRoundOff - cleanTds);
 
-    const updatedBill = await prisma.purchaseBill.update({
+    const finalStatus = status !== undefined ? (String(status).toUpperCase() === 'UNPAID' ? 'UNPAID' : 'PAID') : ((existing as any).status || 'PAID');
+    const finalPaymentMode = paymentMode || payment_mode || (existing as any).payment_mode || (finalStatus === 'UNPAID' ? 'Credit/Unpaid' : 'Cash');
+    const finalDesc = description !== undefined ? String(description) : ((existing as any).description || '');
+
+    const updatedBill = await (prisma.purchaseBill as any).update({
       where: { id },
       data: {
         received_date: receivedDate ? new Date(receivedDate) : existing.received_date,
         company_name: companyName || existing.company_name,
         gst_tin: gstTin !== undefined ? gstTin : existing.gst_tin,
         dc_no: dcNo !== undefined ? dcNo : existing.dc_no,
-        invoice_no: invoiceNo || existing.invoice_no,
+        invoice_no: cleanInvoiceNo,
         sac: sac !== undefined ? sac : existing.sac,
         qty: cleanQty,
         amount: cleanAmount,
@@ -387,9 +487,45 @@ export const updatePurchaseBill = async (req: AuthRequest, res: Response) => {
         tds: cleanTds,
         grand_total: cleanGrandTotal,
         vendor_id: vendorId !== undefined ? vendorId : existing.vendor_id,
-        customer_id: customerId !== undefined ? customerId : existing.customer_id
+        customer_id: customerId !== undefined ? customerId : existing.customer_id,
+        description: finalDesc,
+        payment_mode: finalPaymentMode,
+        status: finalStatus
       }
     });
+
+    // Auto-sync with Ledger (DEBIT entry ONLY if status is PAID)
+    try {
+      await (prisma.ledgerEntry as any).deleteMany({ where: { reference_id: id } });
+      if (finalStatus === 'PAID') {
+        const finalCompanyId = updatedBill.company_id || existing.company_id;
+        const partyId = updatedBill.vendor_id || updatedBill.customer_id || updatedBill.company_name.trim();
+        const ledgerDesc = finalDesc
+          ? `${finalDesc} - Paid via ${finalPaymentMode} (Bill #${updatedBill.invoice_no})`
+          : `Purchase Bill: ${updatedBill.invoice_no} - ${finalPaymentMode}`;
+
+        await (prisma.ledgerEntry as any).create({
+          data: {
+            id: crypto.randomUUID(),
+            party_id: String(partyId),
+            party_name: updatedBill.company_name,
+            party_type: 'vendor',
+            company_id: String(finalCompanyId),
+            date: updatedBill.received_date ? new Date(updatedBill.received_date) : new Date(),
+            type: 'debit',
+            amount: cleanGrandTotal,
+            balance: 0,
+            description: ledgerDesc,
+            reference_id: String(updatedBill.id),
+            vch_type: 'PURCHASE',
+            vch_no: String(updatedBill.invoice_no),
+            status: 'PAID'
+          }
+        });
+      }
+    } catch (err: any) {
+      console.warn('Notice: Ledger update for purchase bill:', err.message);
+    }
 
     res.json({
       id: updatedBill.id,
@@ -407,6 +543,9 @@ export const updatePurchaseBill = async (req: AuthRequest, res: Response) => {
       roundOff: updatedBill.round_off,
       tds: updatedBill.tds,
       grandTotal: updatedBill.grand_total,
+      description: (updatedBill as any).description,
+      paymentMode: (updatedBill as any).payment_mode,
+      status: (updatedBill as any).status,
       company_id: updatedBill.company_id,
       vendorId: updatedBill.vendor_id,
       customerId: updatedBill.customer_id
@@ -427,6 +566,8 @@ export const deletePurchaseBill = async (req: AuthRequest, res: Response) => {
       return;
     }
 
+    // Auto-remove ledger entry on delete
+    await (prisma.ledgerEntry as any).deleteMany({ where: { reference_id: id } }).catch(() => {});
     await prisma.purchaseBill.delete({ where: { id } });
     res.json({ success: true, message: 'Purchase bill deleted successfully' });
   } catch (err: any) {

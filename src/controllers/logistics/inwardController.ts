@@ -3,6 +3,7 @@ import prisma from '../../config/prisma';
 import { AuthRequest } from '../../middleware/authMiddleware';
 import crypto from 'crypto';
 import { generateNextSequence } from '../../utils/sequenceGenerator';
+import { doesInvoiceMatchInward, buildInwardInvoiceOrConditions } from '../../utils/inwardInvoiceMatcher';
 
 export const getItemKey = (desc: any, proc: any) => {
   const d = String(desc || '').toLowerCase().trim();
@@ -52,6 +53,186 @@ export const consumeFromPools = (
   }
 
   return consumed;
+};
+
+export const calculateInwardItemBalances = (
+  inwardItems: any[],
+  invoices: any[],
+  outwards: any[],
+  allReturnedInwards: any[] = []
+) => {
+  const n = inwardItems.length;
+
+  const directInvoiced = new Array(n).fill(0);
+  const directDispatched = new Array(n).fill(0);
+  const directSentToVendor = new Array(n).fill(0);
+  const directReturnedFromVendor = new Array(n).fill(0);
+
+  const invoicedSpecific = new Map<string, number>();
+  const invoicedGeneric = new Map<string, number>();
+  const dispatchedSpecific = new Map<string, number>();
+  const dispatchedGeneric = new Map<string, number>();
+  const sentToVendorSpecific = new Map<string, number>();
+  const sentToVendorGeneric = new Map<string, number>();
+  const returnedFromVendorSpecific = new Map<string, number>();
+  const returnedFromVendorGeneric = new Map<string, number>();
+
+  const getIndex = (it: any): number | null => {
+    if (typeof it.inwardItemIndex === 'number' && it.inwardItemIndex >= 0 && it.inwardItemIndex < n) {
+      return it.inwardItemIndex;
+    }
+    if (typeof it.id === 'string' && it.id.startsWith('inw_')) {
+      const parts = it.id.split('_');
+      const idx = parseInt(parts[1], 10);
+      if (!isNaN(idx) && idx >= 0 && idx < n) {
+        return idx;
+      }
+    }
+    return null;
+  };
+
+  (invoices || []).forEach((inv: any) => {
+    const invItems = Array.isArray(inv.items_json) ? inv.items_json : JSON.parse(inv.items_json || '[]');
+    invItems.forEach((ii: any) => {
+      const qty = parseFloat(ii.qty || ii.quantity || '0') + parseFloat(ii.wopQty || ii.wop_qty || '0');
+      if (qty <= 0) return;
+      const idx = getIndex(ii);
+      const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
+      const p = String(ii.process || '').toLowerCase().trim();
+
+      if (idx !== null) {
+        const inwD = String(inwardItems[idx]?.description || inwardItems[idx]?.item_name || '').toLowerCase().trim();
+        if (!inwD || inwD === d) {
+          directInvoiced[idx] += qty;
+          return;
+        }
+      }
+
+      if (p) {
+        const key = getItemKey(d, p);
+        invoicedSpecific.set(key, (invoicedSpecific.get(key) || 0) + qty);
+      } else if (d) {
+        invoicedGeneric.set(d, (invoicedGeneric.get(d) || 0) + qty);
+      }
+    });
+  });
+
+  (outwards || []).forEach((ow: any) => {
+    const owItems = Array.isArray(ow.items_json) ? ow.items_json : JSON.parse(ow.items_json || '[]');
+    owItems.forEach((oi: any) => {
+      const qty = parseFloat(oi.quantity || oi.qty || '0');
+      if (qty <= 0) return;
+      const idx = getIndex(oi);
+      const d = String(oi.description || oi.item_name || '').toLowerCase().trim();
+      const p = String(oi.process || '').toLowerCase().trim();
+
+      if (ow.party_type === 'vendor') {
+        if (idx !== null) {
+          const inwD = String(inwardItems[idx]?.description || inwardItems[idx]?.item_name || '').toLowerCase().trim();
+          if (!inwD || inwD === d) {
+            directSentToVendor[idx] += qty;
+            return;
+          }
+        }
+        if (p) {
+          const key = getItemKey(d, p);
+          sentToVendorSpecific.set(key, (sentToVendorSpecific.get(key) || 0) + qty);
+        } else if (d) {
+          sentToVendorGeneric.set(d, (sentToVendorGeneric.get(d) || 0) + qty);
+        }
+      } else {
+        if (idx !== null) {
+          const inwD = String(inwardItems[idx]?.description || inwardItems[idx]?.item_name || '').toLowerCase().trim();
+          if (!inwD || inwD === d) {
+            directDispatched[idx] += qty;
+            return;
+          }
+        }
+        if (p) {
+          const key = getItemKey(d, p);
+          dispatchedSpecific.set(key, (dispatchedSpecific.get(key) || 0) + qty);
+        } else if (d) {
+          dispatchedGeneric.set(d, (dispatchedGeneric.get(d) || 0) + qty);
+        }
+      }
+    });
+  });
+
+  (allReturnedInwards || []).forEach((vi: any) => {
+    const viItems = Array.isArray(vi.items_json) ? vi.items_json : JSON.parse(vi.items_json || '[]');
+    viItems.forEach((vii: any) => {
+      const qty = parseFloat(vii.quantity || vii.qty || '0');
+      if (qty <= 0) return;
+      const idx = getIndex(vii);
+      const d = String(vii.description || vii.item_name || '').toLowerCase().trim();
+      const p = String(vii.process || '').toLowerCase().trim();
+
+      if (idx !== null) {
+        const inwD = String(inwardItems[idx]?.description || inwardItems[idx]?.item_name || '').toLowerCase().trim();
+        if (!inwD || inwD === d) {
+          directReturnedFromVendor[idx] += qty;
+          return;
+        }
+      }
+      if (p) {
+        const key = getItemKey(d, p);
+        returnedFromVendorSpecific.set(key, (returnedFromVendorSpecific.get(key) || 0) + qty);
+      } else if (d) {
+        returnedFromVendorGeneric.set(d, (returnedFromVendorGeneric.get(d) || 0) + qty);
+      }
+    });
+  });
+
+  return inwardItems.map((item: any, idx: number) => {
+    const d = String(item.description || item.item_name || '').toLowerCase().trim();
+    const p = String(item.process || '').toLowerCase().trim();
+    const originalQty = parseFloat(item.quantity || item.qty || '0');
+
+    let totalInvoiced = directInvoiced[idx] || 0;
+    let totalDispatched = directDispatched[idx] || 0;
+    let totalSentToVendor = directSentToVendor[idx] || 0;
+    let totalReturnedFromVendor = directReturnedFromVendor[idx] || 0;
+
+    const remainingForInvoiced = Math.max(0, originalQty - totalInvoiced);
+    if (remainingForInvoiced > 0) {
+      totalInvoiced += consumeFromPools(invoicedSpecific, invoicedGeneric, remainingForInvoiced, d, p);
+    }
+
+    const remainingForDispatched = Math.max(0, originalQty - totalDispatched);
+    if (remainingForDispatched > 0) {
+      totalDispatched += consumeFromPools(dispatchedSpecific, dispatchedGeneric, remainingForDispatched, d, p);
+    }
+
+    const remainingForSent = Math.max(0, originalQty - totalSentToVendor);
+    if (remainingForSent > 0) {
+      totalSentToVendor += consumeFromPools(sentToVendorSpecific, sentToVendorGeneric, remainingForSent, d, p);
+    }
+
+    const remainingForReturned = Math.max(0, originalQty - totalReturnedFromVendor);
+    if (remainingForReturned > 0) {
+      totalReturnedFromVendor += consumeFromPools(returnedFromVendorSpecific, returnedFromVendorGeneric, remainingForReturned, d, p);
+    }
+
+    const currentlyAtVendor = Math.max(0, totalSentToVendor - totalReturnedFromVendor);
+    const billingBalance = Math.max(0, originalQty - totalInvoiced);
+    const vendorWorkBalance = Math.max(0, billingBalance - currentlyAtVendor);
+    const dispatchBalance = Math.max(0, originalQty - totalDispatched - currentlyAtVendor);
+
+    return {
+      ...item,
+      originalQty,
+      invoicedQty: totalInvoiced,
+      dispatchedQty: totalDispatched,
+      atVendorQty: currentlyAtVendor,
+      sentToVendor: currentlyAtVendor,
+      returnedQty: totalReturnedFromVendor,
+      billingBalance: billingBalance,
+      vendorWorkBalance: vendorWorkBalance,
+      dispatchBalance: dispatchBalance,
+      remainingQty: Math.max(billingBalance, dispatchBalance),
+      inHouseQty: dispatchBalance
+    };
+  });
 };
 
 export const getInwardEntries = async (req: AuthRequest, res: Response) => {
@@ -210,35 +391,64 @@ export const getInwardEntries = async (req: AuthRequest, res: Response) => {
     const allSearchIds = Array.from(new Set([...inwardIds, ...inwardNos, ...inwardFormattedIds]));
     const numericInwNos = inwardNos.map(n => parseInt(n)).filter(n => !isNaN(n));
 
-    // Also match by dc_no + customer_id for legacy invoices where inward_no was corrupted/missing
+    // Also match by dc_no + customer_id for legacy invoices where inward_id was missing
     const dcCustomerConditions = entries
-      .filter(e => e.dc_no && e.customer_id)
+      .filter(e => String(e.party_type || '').toLowerCase() !== 'vendor' && e.dc_no && e.customer_id)
       .map(e => ({
         dc_no: String(e.dc_no).trim(),
         customer_id: parseInt(String(e.customer_id), 10)
       }))
       .filter(c => c.dc_no && !isNaN(c.customer_id));
 
+    const legacyUnlinkedFilter = { OR: [{ inward_id: null }, { inward_id: '' }] };
     const invoiceQueryOR: any[] = [
-      { inward_id: { in: allSearchIds } },
-      { inward_no: { in: numericInwNos } }
+      { inward_id: { in: allSearchIds } }
     ];
+    if (numericInwNos.length > 0) {
+      invoiceQueryOR.push({
+        inward_no: { in: numericInwNos },
+        ...legacyUnlinkedFilter
+      });
+    }
     if (dcCustomerConditions.length > 0) {
-      invoiceQueryOR.push(...dcCustomerConditions);
+      invoiceQueryOR.push({
+        AND: [
+          { OR: dcCustomerConditions },
+          legacyUnlinkedFilter
+        ]
+      });
+    }
+
+    const invoiceWhere: any = {
+      OR: invoiceQueryOR
+    };
+    if (companyId) {
+      invoiceWhere.company_id = String(companyId);
+    }
+
+    const outwardWhere: any = {
+      inward_id: { in: inwardIds }
+    };
+    if (companyId) {
+      outwardWhere.company_id = String(companyId);
     }
 
     const invoices = await (prisma as any).legacyInvoice.findMany({
-      where: {
-        OR: invoiceQueryOR
-      }
+      where: invoiceWhere
     });
     const outwards = await prisma.outwardEntry.findMany({
-      where: { inward_id: { in: inwardIds } }
+      where: outwardWhere
     });
 
     const outwardIds = outwards.map(o => String(o.id));
+    const allReturnedInwardsWhere: any = {
+      outward_id: { in: outwardIds }
+    };
+    if (companyId) {
+      allReturnedInwardsWhere.company_id = String(companyId);
+    }
     const allReturnedInwards = await prisma.inwardEntry.findMany({
-      where: { outward_id: { in: outwardIds } }
+      where: allReturnedInwardsWhere
     });
 
     // Pre-group outwards
@@ -253,134 +463,14 @@ export const getInwardEntries = async (req: AuthRequest, res: Response) => {
       const items = JSON.parse(e.items_json || '[]');
       const partyId = String(e.customer_id || e.vendor_id || '');
       
-      const entryId = String(e.id || '').toLowerCase().trim();
-      const entryNo = String(e.inward_no || '').toLowerCase().trim();
-      const invoicedForThisEntry = invoices.filter((inv: any) => {
-        if (inv.inward_id) {
-          const invInwId = String(inv.inward_id).toLowerCase().trim();
-          if (invInwId === entryId || invInwId === entryNo || invInwId === `inw_${entryNo}`) {
-            return true;
-          }
-        }
-        if (inv.inward_no && entryNo && String(inv.inward_no) === entryNo) {
-          if (!inv.customer_id || !e.customer_id || String(inv.customer_id) === String(e.customer_id)) {
-            return true;
-          }
-        }
-        // Match by DC No and Customer ID for invoices where inward_no was not set to inward ID
-        if (e.dc_no && inv.dc_no && String(e.dc_no).trim().toLowerCase() === String(inv.dc_no).trim().toLowerCase()) {
-          if (e.customer_id && inv.customer_id && String(e.customer_id) === String(inv.customer_id)) {
-            return true;
-          }
-        }
-        return false;
-      });
+      const invoicedForThisEntry = invoices.filter((inv: any) => doesInvoiceMatchInward(inv, e));
       const outwardsForThisEntry = outwardGroups.get(String(e.id)) || [];
-
-      // 1. Pre-aggregate quantities by item identifier with process awareness
-      const invoicedSpecific = new Map<string, number>();
-      const invoicedGeneric = new Map<string, number>();
-      const dispatchedSpecific = new Map<string, number>();
-      const dispatchedGeneric = new Map<string, number>();
-      const sentToVendorSpecific = new Map<string, number>();
-      const sentToVendorGeneric = new Map<string, number>();
-      const returnedFromVendorSpecific = new Map<string, number>();
-      const returnedFromVendorGeneric = new Map<string, number>();
-
-      invoicedForThisEntry.forEach((inv: any) => {
-        const invItems = JSON.parse(inv.items_json || '[]');
-        invItems.forEach((ii: any) => {
-          const qty = parseFloat(ii.qty || ii.quantity || '0') + parseFloat(ii.wopQty || ii.wop_qty || '0');
-          if (qty <= 0) return;
-          const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
-          const p = String(ii.process || '').toLowerCase().trim();
-          if (p) {
-            const key = getItemKey(d, p);
-            invoicedSpecific.set(key, (invoicedSpecific.get(key) || 0) + qty);
-          } else if (d) {
-            invoicedGeneric.set(d, (invoicedGeneric.get(d) || 0) + qty);
-          }
-        });
-      });
-
-      outwardsForThisEntry.forEach((ow: any) => {
-        const owItems = JSON.parse(ow.items_json || '[]');
-        owItems.forEach((oi: any) => {
-          const qty = parseFloat(oi.quantity || oi.qty || '0');
-          if (qty <= 0) return;
-          const d = String(oi.description || oi.item_name || '').toLowerCase().trim();
-          const p = String(oi.process || '').toLowerCase().trim();
-          if (ow.party_type === 'vendor') {
-            if (p) {
-              const key = getItemKey(d, p);
-              sentToVendorSpecific.set(key, (sentToVendorSpecific.get(key) || 0) + qty);
-            } else if (d) {
-              sentToVendorGeneric.set(d, (sentToVendorGeneric.get(d) || 0) + qty);
-            }
-          } else {
-            if (p) {
-              const key = getItemKey(d, p);
-              dispatchedSpecific.set(key, (dispatchedSpecific.get(key) || 0) + qty);
-            } else if (d) {
-              dispatchedGeneric.set(d, (dispatchedGeneric.get(d) || 0) + qty);
-            }
-          }
-        });
-      });
 
       const relatedVendorInwards = allReturnedInwards.filter((ei: any) => 
         ei.party_type === 'vendor' && outwardsForThisEntry.some(ow => String(ow.id) === String(ei.outward_id))
       );
       
-      relatedVendorInwards.forEach((vi: any) => {
-        const viItems = JSON.parse(vi.items_json || '[]');
-        viItems.forEach((vii: any) => {
-          const qty = parseFloat(vii.quantity || vii.qty || '0');
-          if (qty <= 0) return;
-          const d = String(vii.description || vii.item_name || '').toLowerCase().trim();
-          const p = String(vii.process || '').toLowerCase().trim();
-          if (p) {
-            const key = getItemKey(d, p);
-            returnedFromVendorSpecific.set(key, (returnedFromVendorSpecific.get(key) || 0) + qty);
-          } else if (d) {
-            returnedFromVendorGeneric.set(d, (returnedFromVendorGeneric.get(d) || 0) + qty);
-          }
-        });
-      });
-
-      const balanceItems = items.map((item: any) => {
-        const d = String(item.description || item.item_name || '').toLowerCase().trim();
-        const p = String(item.process || '').toLowerCase().trim();
-        const originalQty = parseFloat(item.quantity || item.qty || '0');
-
-        const totalInvoiced = consumeFromPools(invoicedSpecific, invoicedGeneric, originalQty, d, p);
-        const totalDispatched = consumeFromPools(dispatchedSpecific, dispatchedGeneric, originalQty, d, p);
-        const totalSentToVendor = consumeFromPools(sentToVendorSpecific, sentToVendorGeneric, originalQty, d, p);
-        const totalReturnedFromVendor = consumeFromPools(returnedFromVendorSpecific, returnedFromVendorGeneric, originalQty, d, p);
-
-        const currentlyAtVendor = Math.max(0, totalSentToVendor - totalReturnedFromVendor);
-        
-        // DUAL BALANCE LOGIC:
-        // Billing balance = How much is left to be invoiced
-        // Dispatch balance = How much is left in house to be shipped to customer
-        const billingBalance = Math.max(0, originalQty - totalInvoiced);
-        const vendorWorkBalance = Math.max(0, billingBalance - currentlyAtVendor);
-        const dispatchBalance = Math.max(0, originalQty - totalDispatched - currentlyAtVendor);
-
-        return {
-          ...item,
-          originalQty,
-          invoicedQty: totalInvoiced,
-          dispatchedQty: totalDispatched,
-          atVendorQty: currentlyAtVendor,
-          returnedQty: totalReturnedFromVendor,
-          billingBalance: billingBalance,
-          vendorWorkBalance: vendorWorkBalance,
-          dispatchBalance: dispatchBalance,
-          remainingQty: Math.max(billingBalance, dispatchBalance), // Used for general pending status
-          inHouseQty: dispatchBalance
-        };
-      });
+      const balanceItems = calculateInwardItemBalances(items, invoicedForThisEntry, outwardsForThisEntry, relatedVendorInwards);
 
       return {
         ...e,
@@ -595,29 +685,46 @@ export const getPendingInwardsByCustomer = async (req: AuthRequest, res: Respons
 
     const numCustId = parseInt(customerId, 10);
     const invoiceQueryConditions: any[] = [
-      { inward_id: { in: allSearchIds } },
-      { inward_no: { in: numericInwNos } }
+      { inward_id: { in: allSearchIds } }
     ];
     if (!isNaN(numCustId)) {
-      invoiceQueryConditions.push({ customer_id: numCustId });
+      invoiceQueryConditions.push({
+        customer_id: numCustId,
+        OR: [{ inward_id: null }, { inward_id: '' }]
+      });
+    }
+
+    const relInvWhere: any = {
+      OR: invoiceQueryConditions
+    };
+    if (companyId) {
+      relInvWhere.company_id = String(companyId);
     }
 
     const relatedInvoices = await (prisma as any).legacyInvoice.findMany({
-      where: {
-        OR: invoiceQueryConditions
-      }
+      where: relInvWhere
     });
 
     // 3. Get all related outwards to calculate what's at vendors
+    const relOutwardWhere: any = {
+      inward_id: { in: inwardIds }
+    };
+    if (companyId) {
+      relOutwardWhere.company_id = String(companyId);
+    }
     const relatedOutwards = await prisma.outwardEntry.findMany({
-      where: {
-        inward_id: { in: inwardIds }
-      }
+      where: relOutwardWhere
     });
 
     const outwardIds = relatedOutwards.map(o => String(o.id));
+    const allReturnedWhere: any = {
+      outward_id: { in: outwardIds }
+    };
+    if (companyId) {
+      allReturnedWhere.company_id = String(companyId);
+    }
     const allReturnedInwards = await prisma.inwardEntry.findMany({
-      where: { outward_id: { in: outwardIds } }
+      where: allReturnedWhere
     });
 
     // Pre-group for O(1) lookup
@@ -632,130 +739,14 @@ export const getPendingInwardsByCustomer = async (req: AuthRequest, res: Respons
       const originalItems = JSON.parse(entry.items_json || '[]');
       const partyId = String(entry.customer_id || entry.vendor_id || '');
       
-      const entryId = String(entry.id || '').toLowerCase().trim();
-      const entryNo = String(entry.inward_no || '').toLowerCase().trim();
-      const invoicedForThisEntry = relatedInvoices.filter((inv: any) => {
-        if (inv.inward_id) {
-          const invInwId = String(inv.inward_id).toLowerCase().trim();
-          if (invInwId === entryId || invInwId === entryNo || invInwId === `inw_${entryNo}`) {
-            return true;
-          }
-        }
-        if (inv.inward_no && entryNo && String(inv.inward_no) === entryNo) {
-          if (!inv.customer_id || !entry.customer_id || String(inv.customer_id) === String(entry.customer_id)) {
-            return true;
-          }
-        }
-        // Match by DC No and Customer ID for invoices where inward_no was not set to inward ID
-        if (entry.dc_no && inv.dc_no && String(entry.dc_no).trim().toLowerCase() === String(inv.dc_no).trim().toLowerCase()) {
-          if (entry.customer_id && inv.customer_id && String(entry.customer_id) === String(inv.customer_id)) {
-            return true;
-          }
-        }
-        return false;
-      });
+      const invoicedForThisEntry = relatedInvoices.filter((inv: any) => doesInvoiceMatchInward(inv, entry));
       const outwardsForThisEntry = outwardGroups.get(String(entry.id)) || [];
-
-      const invoicedSpecific = new Map<string, number>();
-      const invoicedGeneric = new Map<string, number>();
-      const dispatchedSpecific = new Map<string, number>();
-      const dispatchedGeneric = new Map<string, number>();
-      const sentToVendorSpecific = new Map<string, number>();
-      const sentToVendorGeneric = new Map<string, number>();
-      const returnedFromVendorSpecific = new Map<string, number>();
-      const returnedFromVendorGeneric = new Map<string, number>();
-
-      invoicedForThisEntry.forEach((inv: any) => {
-        const invItems = JSON.parse(inv.items_json || '[]');
-        invItems.forEach((ii: any) => {
-          const qty = parseFloat(ii.qty || ii.quantity || '0') + parseFloat(ii.wopQty || ii.wop_qty || '0');
-          if (qty <= 0) return;
-          const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
-          const p = String(ii.process || '').toLowerCase().trim();
-          if (p) {
-            const key = getItemKey(d, p);
-            invoicedSpecific.set(key, (invoicedSpecific.get(key) || 0) + qty);
-          } else if (d) {
-            invoicedGeneric.set(d, (invoicedGeneric.get(d) || 0) + qty);
-          }
-        });
-      });
-
-      outwardsForThisEntry.forEach((ow: any) => {
-        const owItems = JSON.parse(ow.items_json || '[]');
-        owItems.forEach((oi: any) => {
-          const qty = parseFloat(oi.quantity || oi.qty || '0');
-          if (qty <= 0) return;
-          const d = String(oi.description || oi.item_name || '').toLowerCase().trim();
-          const p = String(oi.process || '').toLowerCase().trim();
-          if (ow.party_type === 'vendor') {
-            if (p) {
-              const key = getItemKey(d, p);
-              sentToVendorSpecific.set(key, (sentToVendorSpecific.get(key) || 0) + qty);
-            } else if (d) {
-              sentToVendorGeneric.set(d, (sentToVendorGeneric.get(d) || 0) + qty);
-            }
-          } else {
-            if (p) {
-              const key = getItemKey(d, p);
-              dispatchedSpecific.set(key, (dispatchedSpecific.get(key) || 0) + qty);
-            } else if (d) {
-              dispatchedGeneric.set(d, (dispatchedGeneric.get(d) || 0) + qty);
-            }
-          }
-        });
-      });
 
       const vendorInwardsForThisCustomer = allReturnedInwards.filter(i => 
          i.party_type === 'vendor' && outwardsForThisEntry.some(ow => String(ow.id) === String(i.outward_id))
       );
 
-      vendorInwardsForThisCustomer.forEach((vi: any) => {
-        const viItems = JSON.parse(vi.items_json || '[]');
-        viItems.forEach((vii: any) => {
-          const qty = parseFloat(vii.quantity || vii.qty || '0');
-          if (qty <= 0) return;
-          const d = String(vii.description || vii.item_name || '').toLowerCase().trim();
-          const p = String(vii.process || '').toLowerCase().trim();
-          if (p) {
-            const key = getItemKey(d, p);
-            returnedFromVendorSpecific.set(key, (returnedFromVendorSpecific.get(key) || 0) + qty);
-          } else if (d) {
-            returnedFromVendorGeneric.set(d, (returnedFromVendorGeneric.get(d) || 0) + qty);
-          }
-        });
-      });
-
-      const balanceItems = originalItems.map((item: any) => {
-        const d = String(item.description || item.item_name || '').toLowerCase().trim();
-        const p = String(item.process || '').toLowerCase().trim();
-        const original = parseFloat(item.quantity || item.qty || '0');
-
-        const totalInvoicedQty = consumeFromPools(invoicedSpecific, invoicedGeneric, original, d, p);
-        const totalDispatchedQty = consumeFromPools(dispatchedSpecific, dispatchedGeneric, original, d, p);
-        const totalSentToVendorQty = consumeFromPools(sentToVendorSpecific, sentToVendorGeneric, original, d, p);
-        const totalReturnedFromVendorQty = consumeFromPools(returnedFromVendorSpecific, returnedFromVendorGeneric, original, d, p);
-
-        const currentlyAtVendor = Math.max(0, totalSentToVendorQty - totalReturnedFromVendorQty);
-        
-        const billingBalance = Math.max(0, original - totalInvoicedQty);
-        const vendorWorkBalance = Math.max(0, billingBalance - currentlyAtVendor);
-        const dispatchBalance = Math.max(0, original - totalDispatchedQty - currentlyAtVendor);
-
-        return {
-          ...item,
-          originalQty: original,
-          invoicedQty: totalInvoicedQty,
-          dispatchedQty: totalDispatchedQty,
-          sentToVendor: currentlyAtVendor,
-          returnedQty: totalReturnedFromVendorQty,
-          billingBalance: billingBalance,
-          vendorWorkBalance: vendorWorkBalance,
-          dispatchBalance: dispatchBalance,
-          remainingQty: Math.max(billingBalance, dispatchBalance),
-          inHouseQty: dispatchBalance
-        };
-      });
+      const balanceItems = calculateInwardItemBalances(originalItems, invoicedForThisEntry, outwardsForThisEntry, vendorInwardsForThisCustomer);
 
       const isCompleted = (entry.status || '').toLowerCase() === 'completed';
       const hasBillingBalance = balanceItems.some((item: any) => (item.billingBalance || 0) > 0);
@@ -826,28 +817,10 @@ export const getInwardById = async (req: AuthRequest, res: Response) => {
     // Parse items
     const items = JSON.parse(entry.items_json || '[]');
 
-    const entryId = String(entry.id || '').toLowerCase().trim();
     const entryNo = String(entry.inward_no || '').toLowerCase().trim();
 
     // Calculate balances
-    const invoiceConditions: any[] = [{ inward_id: String(entry.id) }];
-    if (entryNo) {
-      invoiceConditions.push({ inward_id: entryNo });
-      invoiceConditions.push({ inward_id: `inw_${entryNo}` });
-      const numNo = parseInt(entryNo, 10);
-      if (!isNaN(numNo)) {
-        invoiceConditions.push({ inward_no: numNo });
-      }
-    }
-    if (entry.dc_no && entry.customer_id) {
-      const numCust = parseInt(String(entry.customer_id), 10);
-      if (!isNaN(numCust)) {
-        invoiceConditions.push({
-          dc_no: String(entry.dc_no).trim(),
-          customer_id: numCust
-        });
-      }
-    }
+    const invoiceConditions = buildInwardInvoiceOrConditions(entry);
 
     const outwardConditions: any[] = [{ inward_id: String(entry.id) }];
     if (entryNo) {
@@ -855,140 +828,42 @@ export const getInwardById = async (req: AuthRequest, res: Response) => {
       outwardConditions.push({ inward_id: `inw_${entryNo}` });
     }
 
+    const inwardCompanyId = entry.company_id || req.user?.company_id;
+    const invWhere: any = { OR: invoiceConditions };
+    if (inwardCompanyId) {
+      invWhere.company_id = String(inwardCompanyId);
+    }
+    const outWhere: any = { OR: outwardConditions };
+    if (inwardCompanyId) {
+      outWhere.company_id = String(inwardCompanyId);
+    }
+    const retInwWhere: any = {
+      party_type: 'vendor',
+      outward_id: { not: null }
+    };
+    if (inwardCompanyId) {
+      retInwWhere.company_id = String(inwardCompanyId);
+    }
+
     const [invoices, outwards, allReturnedInwards] = await Promise.all([
       (prisma as any).legacyInvoice.findMany({
-        where: { OR: invoiceConditions }
+        where: invWhere
       }),
       prisma.outwardEntry.findMany({
-        where: { OR: outwardConditions }
+        where: outWhere
       }),
       prisma.inwardEntry.findMany({
-        where: {
-          party_type: 'vendor',
-          outward_id: { not: null }
-        }
+        where: retInwWhere
       })
     ]);
 
-    const invoicedSpecific = new Map<string, number>();
-    const invoicedGeneric = new Map<string, number>();
-    const dispatchedSpecific = new Map<string, number>();
-    const dispatchedGeneric = new Map<string, number>();
-    const sentToVendorSpecific = new Map<string, number>();
-    const sentToVendorGeneric = new Map<string, number>();
-    const returnedFromVendorSpecific = new Map<string, number>();
-    const returnedFromVendorGeneric = new Map<string, number>();
-
-    invoices.forEach((inv: any) => {
-      let matchesThisEntry = false;
-      if (inv.inward_id) {
-        const invInwId = String(inv.inward_id).toLowerCase().trim();
-        if (invInwId === entryId || invInwId === entryNo || invInwId === `inw_${entryNo}`) {
-          matchesThisEntry = true;
-        }
-      }
-      if (!matchesThisEntry && inv.inward_no && entryNo && String(inv.inward_no) === entryNo) {
-        if (!inv.customer_id || !entry.customer_id || String(inv.customer_id) === String(entry.customer_id)) {
-          matchesThisEntry = true;
-        }
-      }
-      if (!matchesThisEntry && entry.dc_no && inv.dc_no && String(entry.dc_no).trim().toLowerCase() === String(inv.dc_no).trim().toLowerCase()) {
-        if (entry.customer_id && inv.customer_id && String(entry.customer_id) === String(inv.customer_id)) {
-          matchesThisEntry = true;
-        }
-      }
-      if (!matchesThisEntry) return;
-
-      const invItems = JSON.parse(inv.items_json || '[]');
-      invItems.forEach((ii: any) => {
-        const qty = parseFloat(ii.qty || ii.quantity || '0') + parseFloat(ii.wopQty || ii.wop_qty || '0');
-        if (qty <= 0) return;
-        const d = String(ii.description || ii.item_name || '').toLowerCase().trim();
-        const p = String(ii.process || '').toLowerCase().trim();
-        if (p) {
-          const key = getItemKey(d, p);
-          invoicedSpecific.set(key, (invoicedSpecific.get(key) || 0) + qty);
-        } else if (d) {
-          invoicedGeneric.set(d, (invoicedGeneric.get(d) || 0) + qty);
-        }
-      });
-    });
-
-    outwards.forEach((ow: any) => {
-      const owItems = JSON.parse(ow.items_json || '[]');
-      owItems.forEach((oi: any) => {
-        const qty = parseFloat(oi.quantity || oi.qty || '0');
-        if (qty <= 0) return;
-        const d = String(oi.description || oi.item_name || '').toLowerCase().trim();
-        const p = String(oi.process || '').toLowerCase().trim();
-        if (ow.party_type === 'vendor') {
-          if (p) {
-            const key = getItemKey(d, p);
-            sentToVendorSpecific.set(key, (sentToVendorSpecific.get(key) || 0) + qty);
-          } else if (d) {
-            sentToVendorGeneric.set(d, (sentToVendorGeneric.get(d) || 0) + qty);
-          }
-        } else {
-          if (p) {
-            const key = getItemKey(d, p);
-            dispatchedSpecific.set(key, (dispatchedSpecific.get(key) || 0) + qty);
-          } else if (d) {
-            dispatchedGeneric.set(d, (dispatchedGeneric.get(d) || 0) + qty);
-          }
-        }
-      });
-    });
+    const matchingInvoices = invoices.filter((inv: any) => doesInvoiceMatchInward(inv, entry));
 
     const relatedVendorInwards = allReturnedInwards.filter((ei: any) => 
       ei.party_type === 'vendor' && outwards.some((ow: any) => String(ow.id) === String(ei.outward_id))
     );
 
-    relatedVendorInwards.forEach((vi: any) => {
-      const viItems = JSON.parse(vi.items_json || '[]');
-      viItems.forEach((vii: any) => {
-        const qty = parseFloat(vii.quantity || vii.qty || '0');
-        if (qty <= 0) return;
-        const d = String(vii.description || vii.item_name || '').toLowerCase().trim();
-        const p = String(vii.process || '').toLowerCase().trim();
-        if (p) {
-          const key = getItemKey(d, p);
-          returnedFromVendorSpecific.set(key, (returnedFromVendorSpecific.get(key) || 0) + qty);
-        } else if (d) {
-          returnedFromVendorGeneric.set(d, (returnedFromVendorGeneric.get(d) || 0) + qty);
-        }
-      });
-    });
-
-    const balanceItems = items.map((item: any) => {
-      const d = String(item.description || item.item_name || '').toLowerCase().trim();
-      const p = String(item.process || '').toLowerCase().trim();
-      const originalQty = parseFloat(item.quantity || item.qty || '0');
-
-      const totalInvoiced = consumeFromPools(invoicedSpecific, invoicedGeneric, originalQty, d, p);
-      const totalDispatched = consumeFromPools(dispatchedSpecific, dispatchedGeneric, originalQty, d, p);
-      const totalSentToVendor = consumeFromPools(sentToVendorSpecific, sentToVendorGeneric, originalQty, d, p);
-      const totalReturnedFromVendor = consumeFromPools(returnedFromVendorSpecific, returnedFromVendorGeneric, originalQty, d, p);
-
-      const currentlyAtVendor = Math.max(0, totalSentToVendor - totalReturnedFromVendor);
-
-      const billingBalance = Math.max(0, originalQty - totalInvoiced);
-      const vendorWorkBalance = Math.max(0, billingBalance - currentlyAtVendor);
-      const dispatchBalance = Math.max(0, originalQty - totalDispatched - currentlyAtVendor);
-
-      return {
-        ...item,
-        originalQty,
-        invoicedQty: totalInvoiced,
-        dispatchedQty: totalDispatched,
-        atVendorQty: currentlyAtVendor,
-        returnedQty: totalReturnedFromVendor,
-        billingBalance: billingBalance,
-        vendorWorkBalance: vendorWorkBalance,
-        dispatchBalance: dispatchBalance,
-        remainingQty: Math.max(billingBalance, dispatchBalance),
-        inHouseQty: dispatchBalance
-      };
-    });
+    const balanceItems = calculateInwardItemBalances(items, matchingInvoices, outwards, relatedVendorInwards);
 
     res.json({
       ...entry,

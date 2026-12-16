@@ -4,6 +4,7 @@ import { AuthRequest } from '../../middleware/authMiddleware';
 import crypto from 'crypto';
 import { generateNextSequence } from '../../utils/sequenceGenerator';
 import { getItemKey, getGenericKey, consumeFromPools } from './inwardController';
+import { doesInvoiceMatchInward, buildInwardInvoiceOrConditions } from '../../utils/inwardInvoiceMatcher';
 
 let customerNotesColumnEnsured = false;
 async function ensureCustomerNotesColumn() {
@@ -280,25 +281,24 @@ export const createOutwardEntry = async (req: AuthRequest, res: Response) => {
             searchIds.push(String(inward.inward_no));
             searchIds.push(`inw_${inward.inward_no}`);
           }
-          const invoiceOr: any[] = [{ inward_id: { in: searchIds } }];
-          if (inward.inward_no && !isNaN(parseInt(String(inward.inward_no), 10))) {
-            invoiceOr.push({ inward_no: parseInt(String(inward.inward_no), 10) });
+          const invoiceOr = buildInwardInvoiceOrConditions(inward);
+          const targetCompId = inward.company_id || req.body.company_id || req.body.companyId || req.user?.company_id;
+          const invWhere: any = { OR: invoiceOr };
+          if (targetCompId) {
+            invWhere.company_id = String(targetCompId);
           }
-          if (inward.dc_no && inward.customer_id && !isNaN(parseInt(String(inward.customer_id), 10))) {
-            invoiceOr.push({
-              dc_no: String(inward.dc_no).trim(),
-              customer_id: parseInt(String(inward.customer_id), 10)
-            });
+          const outWhere: any = {
+            OR: [
+              { inward_id: { in: searchIds } },
+              { inward_no: { in: searchIds } }
+            ]
+          };
+          if (targetCompId) {
+            outWhere.company_id = String(targetCompId);
           }
-          const allInvoices = await (tx as any).legacyInvoice.findMany({ where: { OR: invoiceOr } });
-          const allOutwards = await tx.outwardEntry.findMany({
-            where: {
-              OR: [
-                { inward_id: { in: searchIds } },
-                { inward_no: { in: searchIds } }
-              ]
-            }
-          });
+          const rawAllInvoices = invoiceOr.length > 0 ? await (tx as any).legacyInvoice.findMany({ where: invWhere }) : [];
+          const allInvoices = rawAllInvoices.filter((inv: any) => doesInvoiceMatchInward(inv, inward));
+          const allOutwards = await tx.outwardEntry.findMany({ where: outWhere });
 
           const invoicedSpecific = new Map<string, number>();
           const invoicedGeneric = new Map<string, number>();
@@ -449,25 +449,24 @@ export const updateOutwardEntry = async (req: AuthRequest, res: Response) => {
             searchIds.push(String(inward.inward_no));
             searchIds.push(`inw_${inward.inward_no}`);
           }
-          const invoiceOr: any[] = [{ inward_id: { in: searchIds } }];
-          if (inward.inward_no && !isNaN(parseInt(String(inward.inward_no), 10))) {
-            invoiceOr.push({ inward_no: parseInt(String(inward.inward_no), 10) });
+          const invoiceOr = buildInwardInvoiceOrConditions(inward);
+          const targetCompId = inward.company_id || req.body.company_id || req.body.companyId || req.user?.company_id;
+          const invWhere: any = { OR: invoiceOr };
+          if (targetCompId) {
+            invWhere.company_id = String(targetCompId);
           }
-          if (inward.dc_no && inward.customer_id && !isNaN(parseInt(String(inward.customer_id), 10))) {
-            invoiceOr.push({
-              dc_no: String(inward.dc_no).trim(),
-              customer_id: parseInt(String(inward.customer_id), 10)
-            });
+          const outWhere: any = {
+            OR: [
+              { inward_id: { in: searchIds } },
+              { inward_no: { in: searchIds } }
+            ]
+          };
+          if (targetCompId) {
+            outWhere.company_id = String(targetCompId);
           }
-          const allInvoices = await (tx as any).legacyInvoice.findMany({ where: { OR: invoiceOr } });
-          const allOutwards = await tx.outwardEntry.findMany({
-            where: {
-              OR: [
-                { inward_id: { in: searchIds } },
-                { inward_no: { in: searchIds } }
-              ]
-            }
-          });
+          const rawAllInvoices = invoiceOr.length > 0 ? await (tx as any).legacyInvoice.findMany({ where: invWhere }) : [];
+          const allInvoices = rawAllInvoices.filter((inv: any) => doesInvoiceMatchInward(inv, inward));
+          const allOutwards = await tx.outwardEntry.findMany({ where: outWhere });
 
           const invoicedSpecific = new Map<string, number>();
           const invoicedGeneric = new Map<string, number>();

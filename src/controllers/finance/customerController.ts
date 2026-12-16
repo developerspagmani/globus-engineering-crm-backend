@@ -87,7 +87,9 @@ export const getAllCustomers = async (req: AuthRequest, res: Response) => {
     const mapped = customers.map(c => ({
       id: c.id.toString(),
       name: c.customer_name,
-      company: c.customer_name,
+      company: c.company_name || '',
+      company_name: c.company_name || '',
+      companyName: c.company_name || '',
       email: c.email || c.email_id1 || c.email_id2 || c.email_id3,
       phone: c.phone || c.phone_number1 || c.phone_number2 || c.phone_number3,
       industry: c.industry,
@@ -156,7 +158,9 @@ const toSafeInt = (val: any): number | null => {
 const formatCustomerResponse = (c: any) => ({
   id: c.id.toString(),
   name: c.customer_name,
-  company: c.customer_name,
+  company: c.company_name || '',
+  company_name: c.company_name || '',
+  companyName: c.company_name || '',
   email: c.email || c.email_id1 || c.email_id2 || c.email_id3 || '',
   phone: c.phone || c.phone_number1 || c.phone_number2 || c.phone_number3 || '',
   industry: c.industry || '',
@@ -204,7 +208,7 @@ const syncCustomerToLead = async (customer: any, fallbackAgentId?: string) => {
   try {
     if (isLead) {
       const leadName = customer.contact_person1 || customer.customer_name || 'Prospect';
-      const leadCompany = customer.customer_name || customer.contact_person1 || 'Company';
+      const leadCompany = customer.company_name || customer.customer_name || customer.contact_person1 || 'Company';
       const leadEmail = customer.email || customer.email_id1 || customer.email_id2 || customer.email_id3 || '';
       const leadPhone = customer.phone || customer.phone_number1 || customer.phone_number2 || customer.phone_number3 || '-';
       const leadIndustry = customer.industry || 'Automotive';
@@ -352,7 +356,8 @@ export const createCustomer = async (req: AuthRequest, res: Response) => {
   try {
     const customer = await prisma.legacyCustomer.create({
       data: {
-        customer_name: name ?? req.body.customer_name ?? req.body.company,
+        customer_name: name ?? req.body.customer_name,
+        company_name: req.body.company_name ?? req.body.companyName ?? req.body.company ?? null,
         email: email ?? req.body.email,
         phone: phone ?? req.body.phone,
         industry: industry ?? req.body.industry,
@@ -417,7 +422,8 @@ export const updateCustomer = async (req: AuthRequest, res: Response) => {
 
   try {
     const updateData: any = {
-      customer_name: name ?? req.body.customer_name ?? req.body.company,
+      customer_name: name ?? req.body.customer_name,
+      company_name: req.body.company_name ?? req.body.companyName ?? req.body.company ?? undefined,
       email: email ?? req.body.email,
       phone: phone ?? req.body.phone,
       industry: industry ?? req.body.industry,

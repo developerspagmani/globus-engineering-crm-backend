@@ -11,6 +11,7 @@ datasource db {
 model LegacyCustomer {
   id              Int             @id @default(autoincrement())
   customer_name   String?         @db.VarChar(200)
+  company_name    String?         @db.VarChar(200)
   street1         String?         @db.VarChar(250)
   street2         String?         @db.VarChar(250)
   city            String?         @db.VarChar(150)
@@ -373,6 +374,7 @@ model LedgerEntry {
   created_at   DateTime? @default(now()) @db.Timestamp(0)
   vch_type     String?   @db.VarChar(50)
   vch_no       String?   @db.VarChar(50)
+  status       String?   @default("PAID") @db.VarChar(50)
 
   @@index([company_id, party_id, date])
   @@index([party_id, date])
@@ -722,6 +724,7 @@ model EmailLog {
 model TblCustomer {
   id              Int       @id @default(autoincrement())
   customer_name   String?   @db.VarChar(200)
+  company_name    String?   @db.VarChar(200)
   street1         String?   @db.VarChar(250)
   street2         String?   @db.VarChar(250)
   city            String?   @db.VarChar(150)
@@ -837,6 +840,9 @@ model PurchaseBill {
   created_at    DateTime? @default(now()) @db.Timestamp(0)
   vendor_id     String?   @db.VarChar(50)
   customer_id   String?   @db.VarChar(50)
+  description   String?   @db.Text
+  payment_mode  String?   @default("Cash") @db.VarChar(50)
+  status        String?   @default("PAID") @db.VarChar(50)
 
   @@map("app_purchase_bills")
 }
