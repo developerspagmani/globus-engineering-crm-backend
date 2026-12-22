@@ -7,6 +7,13 @@ import crypto from 'crypto';
 import { getItemKey, getGenericKey, consumeFromPools, calculateInwardItemBalances } from '../logistics/inwardController';
 import { doesInvoiceMatchInward, buildInwardInvoiceOrConditions } from '../../utils/inwardInvoiceMatcher';
 
+// Resolves a tax rate while treating an explicit 0 as valid (0%), unlike `value || fallback`.
+const resolveTaxRate = (value: any, fallback = 18): number => {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = parseFloat(String(value));
+  return Number.isNaN(parsed) ? fallback : parsed;
+};
+
 export const getAllInvoices = async (req: AuthRequest, res: Response) => {
   const user = req.user;
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
@@ -403,7 +410,7 @@ export const getAllInvoices = async (req: AuthRequest, res: Response) => {
             wopQty: parseFloat(String(it.wopQty ?? it.wop_qty ?? '0')) || 0,
             unitPrice: price,
             amount,
-            tax: isWop ? 0 : (parseFloat(String(it.tax ?? '0')) || Math.round(amount * (parseFloat(String(inv.tax_rate || 18)) / 100) * 100) / 100),
+            tax: isWop ? 0 : (it.tax !== undefined && it.tax !== null && it.tax !== '' ? parseFloat(String(it.tax)) : Math.round(amount * (resolveTaxRate(inv.tax_rate) / 100) * 100) / 100),
             total: isWop ? 0 : (parseFloat(String(it.total ?? '0')) || amount)
           };
         }),
@@ -750,7 +757,7 @@ export const createInvoice = async (req: AuthRequest, res: Response) => {
     shippingName, shipping_name, shippingAddress, shipping_address, shippingState, shipping_state, shippingGstin, shipping_gstin } = req.body;
 
   const isWOP = String(billType || '').toLowerCase().includes('without');
-  const finalTaxRate = parseFloat(String(tax_rate || taxRate || '18')) || 18;
+  const finalTaxRate = resolveTaxRate(tax_rate ?? taxRate);
   const finalDiscount = discount !== undefined ? (parseFloat(String(discount || '0')) || 0) : 0;
   const finalOtherCharges = other_charges !== undefined ? (parseFloat(String(other_charges || '0')) || 0) : 0;
 
@@ -1131,7 +1138,7 @@ export const updateInvoice = async (req: AuthRequest, res: Response) => {
 } = req.body;
 
 const isWOP = String(billType || '').toLowerCase().includes('without');
-const finalTaxRate = (tax_rate || taxRate) ? (parseFloat(String(tax_rate || taxRate)) || 18) : 18;
+const finalTaxRate = resolveTaxRate(tax_rate ?? taxRate);
 const finalDiscount = discount !== undefined ? (parseFloat(String(discount || '0')) || 0) : undefined;
 const finalOtherCharges = other_charges !== undefined ? (parseFloat(String(other_charges || '0')) || 0) : undefined;
 
